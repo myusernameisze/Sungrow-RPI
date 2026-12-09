@@ -27,6 +27,7 @@
 # THE SOFTWARE.
 
 import logging
+import time
 
 from . import epdconfig
 
@@ -51,7 +52,7 @@ class EPD:
         epdconfig.digital_write(self.reset_pin, 1)
         epdconfig.delay_ms(20)
         epdconfig.digital_write(self.reset_pin, 0)
-        epdconfig.delay_ms(10)
+        epdconfig.delay_ms(2)
         epdconfig.digital_write(self.reset_pin, 1)
         epdconfig.delay_ms(20)
 
@@ -67,11 +68,16 @@ class EPD:
         epdconfig.digital_write(self.dc_pin, 1)
         epdconfig.spi_writebyte2(data)
 
-    def ReadBusy(self) -> None:
+    def ReadBusy(self, timeout_s: float = 10.0) -> bool:
         logger.debug("e-Paper busy")
+        deadline = time.monotonic() + timeout_s
         while epdconfig.digital_read(self.busy_pin) == 1:
+            if time.monotonic() >= deadline:
+                logger.warning("e-Paper BUSY timeout after %.1fs", timeout_s)
+                return False
             epdconfig.delay_ms(10)
         logger.debug("e-Paper busy release")
+        return True
 
     def TurnOnDisplay(self) -> None:
         self.send_command(0x22)
@@ -123,16 +129,9 @@ class EPD:
         self.send_command(0x11)  # Data entry mode: X+, Y+
         self.send_data(0x03)
 
-        self.send_command(0x3C)  # BorderWaveform for full refresh
-        self.send_data(0x05)
-
-        self.send_command(0x18)  # Internal temperature sensor (fixes POR 0x48 default)
-        self.send_data(0x80)
-
         self._set_ram_window(0x00, 0x15, 0x0000, 0x0107)
         self._set_ram_cursor(0x00, 0x0000)
 
-        self.ReadBusy()
         return 0
 
     def init_Fast(self) -> int:
@@ -229,47 +228,24 @@ class EPD:
         self._write_full_planes(image)
         self.TurnOnDisplay_Fast()
 
-        # Clear synthetic 0x1A=0x64 override without driving the panel so
-        # subsequent Mode 2 partial updates resume internal temperature sensing.
-        self.send_command(0x12)  # SWRESET
+    def display_Partial_Frame(self, image: bytes | bytearray | list[int]) -> None:
+        """Refresh full 5,808-byte 0x24 plane using vendor Mode 2 partial sequence."""
+        self.reset()
         self.ReadBusy()
 
-        self.send_command(0x11)
-        self.send_data(0x03)
-        self.send_command(0x3C)
-        self.send_data(0x80)
-        self.send_command(0x18)
-        self.send_data(0x80)
-        self._write_full_planes(image)
-
-    def prepare_partial(self) -> None:
-        """Configure SSD1680 for Mode 2 partial updates without resetting controller state."""
         self.send_command(0x3C)  # BorderWaveform: VCOM (no border flash)
         self.send_data(0x80)
-        self.send_command(0x18)  # Internal temperature sensor
-        self.send_data(0x80)
+
         self.send_command(0x11)  # Data entry mode: X+, Y+
         self.send_data(0x03)
 
-    def write_window(
-        self,
-        x_byte_start: int,
-        x_byte_end: int,
-        y_start: int,
-        y_end: int,
-        old_chunk: bytes | bytearray | None = None,
-        new_chunk: bytes | bytearray | None = None,
-    ) -> None:
-        """Set a RAM window and optionally write 0x26 (old) and/or 0x24 (new) chunks."""
-        self._set_ram_window(x_byte_start, x_byte_end, y_start, y_end)
-        if old_chunk is not None:
-            self._set_ram_cursor(x_byte_start, y_start)
-            self.send_command(0x26)
-            self.send_data_bulk(old_chunk)
-        if new_chunk is not None:
-            self._set_ram_cursor(x_byte_start, y_start)
-            self.send_command(0x24)
-            self.send_data_bulk(new_chunk)
+        self._set_ram_window(0x00, 0x15, 0x0000, 0x0107)
+        self._set_ram_cursor(0x00, 0x0000)
+
+        self.send_command(0x24)  # Write 0x24 only; Mode 2 hardware Ping-Pong retains 0x26
+        self.send_data_bulk(image)
+
+        self.TurnOnDisplay_Partial()
 
     def display_Base_color(self, color: int) -> None:
         total = (self.width // 8) * self.height

@@ -67,8 +67,8 @@ class DashboardConfig:
     fast_delta_pct: float = 0.20
     fast_delta_soc: float = 1.0
     fast_delta_kwh: float = 0.5
-    fast_clean_every: int = 45
-    full_refresh_every: int = 180
+    fast_clean_every: int = 30
+    full_refresh_every: int = 120
     preview_only: bool = False
     save_output_png: bool = True
     output_png_path: Path = Path("output.png")
@@ -142,8 +142,8 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         fast_delta_pct=float(os.environ.get("FAST_DELTA_PCT", "0.20") or "0.20"),
         fast_delta_soc=float(os.environ.get("FAST_DELTA_SOC", "1.0") or "1.0"),
         fast_delta_kwh=float(os.environ.get("FAST_DELTA_KWH", "0.5") or "0.5"),
-        fast_clean_every=int(os.environ.get("FAST_CLEAN_EVERY", "45") or "45"),
-        full_refresh_every=int(os.environ.get("FULL_REFRESH_EVERY", "180") or "180"),
+        fast_clean_every=int(os.environ.get("FAST_CLEAN_EVERY", "30") or "30"),
+        full_refresh_every=int(os.environ.get("FULL_REFRESH_EVERY", "120") or "120"),
         preview_only=preview_only,
         save_output_png=_parse_bool(os.environ.get("SAVE_OUTPUT_PNG"), True),
         output_png_path=out_png,
@@ -669,7 +669,7 @@ class EpaperDisplay:
         return "fast"
 
     def show_partial(self, dirty_tiles: Sequence[TileSpec], all_tiles: Sequence[TileSpec]) -> str:
-        """Update only dirty tiles via non-intrusive glyph pre-clear and dual-RAM sync."""
+        """Update dirty tiles via glyph-level pre-clear and vendor full-0x24 partial frames."""
         if not dirty_tiles:
             return "none"
         if self.prev_buf is None or (
@@ -693,44 +693,16 @@ class EpaperDisplay:
         clear_buf = self._getbuffer(clear_canvas)
         new_buf = self._getbuffer(next_canvas)
 
-        tile_windows = []
-        for tile in dirty_tiles:
-            xb0, xb1, ys, ye = tile_controller_window(tile.col, tile.row)
-            old_chunk = extract_window_bytes(self.prev_buf, xb0, xb1, ys, ye)
-            clear_chunk = extract_window_bytes(clear_buf, xb0, xb1, ys, ye)
-            new_chunk = extract_window_bytes(new_buf, xb0, xb1, ys, ye)
-            tile_windows.append((xb0, xb1, ys, ye, old_chunk, clear_chunk, new_chunk))
-
-        needs_preclear = any(clear_chunk != old_chunk for *_, old_chunk, clear_chunk, _ in tile_windows)
+        needs_preclear = clear_buf != self.prev_buf
 
         if self._epd is not None:
             self._sleeping = False
-            epd = self._epd
             if needs_preclear:
-                # Pass 1: Localized white pre-clear of changed glyphs only
-                epd.prepare_partial()
-                for xb0, xb1, ys, ye, old_chunk, clear_chunk, _ in tile_windows:
-                    if clear_chunk != old_chunk:
-                        epd.write_window(xb0, xb1, ys, ye, old_chunk=old_chunk, new_chunk=clear_chunk)
-                epd.TurnOnDisplay_Partial()
-                # Post-Pass-1 Dual-RAM Sync
-                for xb0, xb1, ys, ye, old_chunk, clear_chunk, _ in tile_windows:
-                    if clear_chunk != old_chunk:
-                        epd.write_window(xb0, xb1, ys, ye, old_chunk=clear_chunk, new_chunk=clear_chunk)
-
-            # Pass 2: Write crisp new glyphs onto clean white
-            epd.prepare_partial()
-            for xb0, xb1, ys, ye, _, clear_chunk, new_chunk in tile_windows:
-                epd.write_window(xb0, xb1, ys, ye, old_chunk=clear_chunk, new_chunk=new_chunk)
-            epd.TurnOnDisplay_Partial()
-            # Post-Pass-2 Dual-RAM Sync (mandatory hardware invariant: 0x26 == 0x24 == new_buf)
-            for xb0, xb1, ys, ye, _, _, new_chunk in tile_windows:
-                epd.write_window(xb0, xb1, ys, ye, old_chunk=new_chunk, new_chunk=new_chunk)
+                self._epd.display_Partial_Frame(clear_buf)
+            self._epd.display_Partial_Frame(new_buf)
 
         self.canvas = next_canvas
-        for xb0, xb1, ys, ye, *_ in tile_windows:
-            apply_window_bytes(self.prev_buf, new_buf, xb0, xb1, ys, ye)
-
+        self.prev_buf = bytearray(new_buf)
         self.partial_count += 1
         self._maybe_save_png()
         return "partial-clean" if needs_preclear else "partial"
