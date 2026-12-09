@@ -1,0 +1,4 @@
+Pillow>=10.0
+spidev>=3.6; platform_machine == 'aarch64' or platform_machine == 'armv7l'
+gpiozero>=2.0; platform_machine == 'aarch64' or platform_machine == 'armv7l'
+lgpio>=0.2; platform_machine == 'aarch64' or platform_machine == 'armv7l'

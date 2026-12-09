@@ -1,0 +1,816 @@
+"""Sungrow-RPI 2.7-inch e-Paper solar dashboard with SSD1680 partial window updates."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import functools
+import logging
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+from typing import Sequence
+
+from PIL import Image, ImageDraw, ImageFont
+
+from sungrow_modbus import SolarMetrics, SungrowPoller
+
+WIDTH = 264
+HEIGHT = 176
+COLS = 4
+ROWS = 2
+CELL_W = WIDTH // COLS  # 66
+CELL_H = HEIGHT // ROWS  # 88
+ROW_BYTES = 176 // 8  # 22
+
+_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+)
+_BOLD_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+)
+
+logger = logging.getLogger("sungrow_rpi")
+
+
+@dataclass(frozen=True)
+class TileSpec:
+    """Visual and numeric representation of a single dashboard tile."""
+
+    col: int
+    row: int
+    title: str
+    subtitle: str
+    value_pair: tuple[str, str]
+    raw_value: float | None
+    kind: str  # 'power' | 'battery_power' | 'soc' | 'energy'
+
+
+@dataclass(frozen=True)
+class DashboardConfig:
+    """Runtime configuration loaded from environment / .env and CLI flags."""
+
+    host: str = ""
+    port: int = 502
+    unit_id: str = ""
+    timezone: str = "Europe/Rome"
+    poll_interval: float = 2.0
+    fast_refresh_interval: float = 2.0
+    normal_refresh_interval: float = 4.0
+    fast_delta_w: float = 250.0
+    fast_delta_pct: float = 0.20
+    fast_delta_soc: float = 1.0
+    fast_delta_kwh: float = 0.5
+    full_refresh_every: int = 120
+    preview_only: bool = False
+    save_output_png: bool = True
+    output_png_path: Path = Path("output.png")
+    state_path: Path = Path(".state/daily_energy.json")
+    error_timeout_seconds: float = 30.0
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def load_dotenv(path: Path = Path(".env")) -> None:
+    """Populate os.environ from a local .env file without overriding existing vars."""
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        if key:
+            os.environ.setdefault(key, val)
+
+
+def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
+    """Build DashboardConfig from environment variables and optional CLI overrides."""
+    base_dir = Path(__file__).resolve().parent
+    load_dotenv(base_dir / ".env")
+
+    host = os.environ.get("SUNGROW_HOST", "").strip()
+    port = int(os.environ.get("SUNGROW_PORT", "502") or "502")
+    unit_id = os.environ.get("SUNGROW_UNIT_ID", "").strip()
+    preview_only = _parse_bool(os.environ.get("PREVIEW_ONLY"), False)
+
+    if args is not None:
+        if getattr(args, "host", None):
+            host = args.host.strip()
+        if getattr(args, "port", None):
+            port = int(args.port)
+        if getattr(args, "unit_id", None) is not None:
+            unit_id = str(args.unit_id).strip()
+        if getattr(args, "preview", False):
+            preview_only = True
+
+    out_png = Path(os.environ.get("OUTPUT_PNG_PATH", "output.png"))
+    if not out_png.is_absolute():
+        out_png = base_dir / out_png
+    state_path = Path(os.environ.get("STATE_PATH", ".state/daily_energy.json"))
+    if not state_path.is_absolute():
+        state_path = base_dir / state_path
+
+    return DashboardConfig(
+        host=host,
+        port=port,
+        unit_id=unit_id,
+        timezone=os.environ.get("TIME_ZONE", "Europe/Rome").strip() or "Europe/Rome",
+        poll_interval=float(os.environ.get("POLL_INTERVAL", "2.0") or "2.0"),
+        fast_refresh_interval=float(os.environ.get("FAST_REFRESH_INTERVAL", "2.0") or "2.0"),
+        normal_refresh_interval=float(os.environ.get("NORMAL_REFRESH_INTERVAL", "4.0") or "4.0"),
+        fast_delta_w=float(os.environ.get("FAST_DELTA_W", "250") or "250"),
+        fast_delta_pct=float(os.environ.get("FAST_DELTA_PCT", "0.20") or "0.20"),
+        fast_delta_soc=float(os.environ.get("FAST_DELTA_SOC", "1.0") or "1.0"),
+        fast_delta_kwh=float(os.environ.get("FAST_DELTA_KWH", "0.5") or "0.5"),
+        full_refresh_every=int(os.environ.get("FULL_REFRESH_EVERY", "120") or "120"),
+        preview_only=preview_only,
+        save_output_png=_parse_bool(os.environ.get("SAVE_OUTPUT_PNG"), True),
+        output_png_path=out_png,
+        state_path=state_path,
+    )
+
+
+def power(val: float | int | None) -> tuple[str, str]:
+    """Format a power reading in W or kW."""
+    if val is None:
+        return ("--", "")
+    v = float(val)
+    if abs(v) < 1000.0:
+        return (f"{int(round(v))}", "W")
+    kw = v / 1000.0
+    if abs(kw) >= 100.0:
+        return (f"{kw:.0f}", "kW")
+    return (f"{kw:.1f}", "kW")
+
+
+def energy(val: float | int | None) -> tuple[str, str]:
+    """Format an energy reading in kWh or MWh."""
+    if val is None:
+        return ("--", "")
+    v = float(val)
+    if abs(v) >= 1000.0:
+        return (f"{v / 1000.0:.2f}", "MWh")
+    if abs(v) >= 100.0:
+        return (f"{v:.0f}", "kWh")
+    return (f"{v:.1f}", "kWh")
+
+
+def percent(val: float | int | None) -> tuple[str, str]:
+    """Format a percentage reading."""
+    if val is None:
+        return ("--", "")
+    return (f"{int(round(float(val)))}", "%")
+
+
+@functools.lru_cache(maxsize=32)
+def get_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load and cache a TrueType font, falling back to Pillow's default font."""
+    candidates = _BOLD_FONT_CANDIDATES if bold else _FONT_CANDIDATES
+    for path in candidates:
+        if Path(path).is_file():
+            return ImageFont.truetype(path, size=size)
+    for path in _FONT_CANDIDATES:
+        if Path(path).is_file():
+            return ImageFont.truetype(path, size=size)
+    return ImageFont.load_default()
+
+
+def build_tiles(metrics: SolarMetrics) -> list[TileSpec]:
+    """Convert SolarMetrics into the 8 ordered TileSpec cells (2x4 grid)."""
+    chg = metrics.battery_charging_power
+    dis = metrics.battery_discharging_power
+    if chg is not None and chg > 0:
+        batt_sub = "CAR"
+        batt_pair = power(chg)
+        batt_raw: float | None = float(chg)
+    elif dis is not None and dis > 0:
+        batt_sub = "SCA"
+        batt_pair = power(dis)
+        batt_raw = float(dis)
+    else:
+        batt_sub = ""
+        batt_pair = ("--", "")
+        batt_raw = 0.0 if (chg is not None or dis is not None) else None
+
+    return [
+        TileSpec(
+            col=0,
+            row=0,
+            title="CASA",
+            subtitle="",
+            value_pair=power(metrics.home_power),
+            raw_value=float(metrics.home_power) if metrics.home_power is not None else None,
+            kind="power",
+        ),
+        TileSpec(
+            col=1,
+            row=0,
+            title="SOLAR",
+            subtitle="MPPT 1+2",
+            value_pair=power(metrics.solar_power),
+            raw_value=float(metrics.solar_power) if metrics.solar_power is not None else None,
+            kind="power",
+        ),
+        TileSpec(
+            col=2,
+            row=0,
+            title="BATT.",
+            subtitle=batt_sub,
+            value_pair=batt_pair,
+            raw_value=batt_raw,
+            kind="battery_power",
+        ),
+        TileSpec(
+            col=3,
+            row=0,
+            title="SOC",
+            subtitle="BATT.",
+            value_pair=percent(metrics.battery_soc),
+            raw_value=float(metrics.battery_soc) if metrics.battery_soc is not None else None,
+            kind="soc",
+        ),
+        TileSpec(
+            col=0,
+            row=1,
+            title="CONS.",
+            subtitle="",
+            value_pair=energy(metrics.home_energy_today),
+            raw_value=(
+                float(metrics.home_energy_today)
+                if metrics.home_energy_today is not None
+                else None
+            ),
+            kind="energy",
+        ),
+        TileSpec(
+            col=1,
+            row=1,
+            title="SOLAR",
+            subtitle="",
+            value_pair=energy(metrics.solar_energy_today),
+            raw_value=(
+                float(metrics.solar_energy_today)
+                if metrics.solar_energy_today is not None
+                else None
+            ),
+            kind="energy",
+        ),
+        TileSpec(
+            col=2,
+            row=1,
+            title="IMP.",
+            subtitle="",
+            value_pair=energy(metrics.grid_import_today),
+            raw_value=(
+                float(metrics.grid_import_today)
+                if metrics.grid_import_today is not None
+                else None
+            ),
+            kind="energy",
+        ),
+        TileSpec(
+            col=3,
+            row=1,
+            title="ESP.",
+            subtitle="",
+            value_pair=energy(metrics.grid_export_today),
+            raw_value=(
+                float(metrics.grid_export_today)
+                if metrics.grid_export_today is not None
+                else None
+            ),
+            kind="energy",
+        ),
+    ]
+
+
+def _draw_centered_text(
+    draw: ImageDraw.ImageDraw,
+    cx: int,
+    top_y: int,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> None:
+    if not text:
+        return
+    bbox = draw.textbbox((0, 0), text, font=font)
+    text_w = bbox[2] - bbox[0]
+    draw.text((cx - text_w // 2 - bbox[0], top_y - bbox[1]), text, fill=0, font=font)
+
+
+def draw_tile(draw: ImageDraw.ImageDraw, tile: TileSpec) -> None:
+    """Clear and draw a single 66x88 tile onto an existing 1-bit canvas."""
+    x = tile.col * CELL_W
+    y = tile.row * CELL_H
+
+    draw.rectangle((x, y, x + CELL_W - 1, y + CELL_H - 1), fill=1, outline=0)
+
+    title_font = get_font(14)
+    title_box = draw.textbbox((0, 0), tile.title, font=title_font)
+    draw.text(
+        (x + (CELL_W - (title_box[2] - title_box[0])) // 2, y + 5),
+        tile.title,
+        font=title_font,
+        fill=0,
+    )
+
+    if tile.subtitle:
+        sub_font = get_font(10)
+        sub_box = draw.textbbox((0, 0), tile.subtitle, font=sub_font)
+        draw.text(
+            (x + (CELL_W - (sub_box[2] - sub_box[0])) // 2, y + 21),
+            tile.subtitle,
+            font=sub_font,
+            fill=0,
+        )
+
+    value_text, unit_text = tile.value_pair
+    val_size = 29 if len(value_text) <= 3 else 26
+    val_font = get_font(val_size)
+    val_box = draw.textbbox((0, 0), value_text, font=val_font)
+    while val_size > 18 and (val_box[2] - val_box[0]) > CELL_W - 6:
+        val_size -= 2
+        val_font = get_font(val_size)
+        val_box = draw.textbbox((0, 0), value_text, font=val_font)
+
+    draw.text(
+        (x + (CELL_W - (val_box[2] - val_box[0])) // 2, y + 31),
+        value_text,
+        font=val_font,
+        fill=0,
+    )
+
+    if unit_text:
+        unit_font = get_font(14)
+        unit_box = draw.textbbox((0, 0), unit_text, font=unit_font)
+        draw.text(
+            (x + (CELL_W - (unit_box[2] - unit_box[0])) // 2, y + 70),
+            unit_text,
+            font=unit_font,
+            fill=0,
+        )
+
+
+def render(metrics: SolarMetrics) -> Image.Image:
+    """Render a full 264x176 1-bit dashboard image for the given metrics."""
+    canvas = Image.new("1", (WIDTH, HEIGHT), 1)
+    draw = ImageDraw.Draw(canvas)
+    for tile in build_tiles(metrics):
+        draw_tile(draw, tile)
+    return canvas
+
+
+def render_error(message: str) -> Image.Image:
+    """Render a clean full-screen connection error notice."""
+    canvas = Image.new("1", (WIDTH, HEIGHT), 1)
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((2, 2, WIDTH - 3, HEIGHT - 3), fill=1, outline=0)
+    draw.rectangle((2, 2, WIDTH - 3, 28), fill=0)
+
+    hdr_font = get_font(13, bold=True)
+    hdr_bbox = draw.textbbox((0, 0), "MODBUS OFFLINE", font=hdr_font)
+    draw.text(
+        ((WIDTH - (hdr_bbox[2] - hdr_bbox[0])) // 2, 7 - hdr_bbox[1]),
+        "MODBUS OFFLINE",
+        fill=1,
+        font=hdr_font,
+    )
+
+    body_font = get_font(12, bold=False)
+    words = message.split()
+    lines: list[str] = []
+    cur = ""
+    for word in words:
+        cand = f"{cur} {word}".strip()
+        bbox = draw.textbbox((0, 0), cand, font=body_font)
+        if (bbox[2] - bbox[0]) <= WIDTH - 24:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+
+    y_pos = 52
+    for line in lines[:5]:
+        _draw_centered_text(draw, WIDTH // 2, y_pos, line, body_font)
+        y_pos += 20
+    return canvas
+
+
+def tile_controller_window(col: int, row: int) -> tuple[int, int, int, int]:
+    """Return (x_byte_start, x_byte_end, y_start, y_end) inclusive in SSD1680 RAM."""
+    if not (0 <= col < COLS and 0 <= row < ROWS):
+        raise ValueError(f"Tile ({col}, {row}) out of bounds")
+    lx0 = col * CELL_W + 1
+    lx1 = (col + 1) * CELL_W - 1
+    y_start = WIDTH - lx1
+    y_end = WIDTH - lx0 - 1
+    if row == 0:
+        x_byte_start, x_byte_end = 2, 10
+    else:
+        x_byte_start, x_byte_end = 13, 21
+    return x_byte_start, x_byte_end, y_start, y_end
+
+
+def extract_window_bytes(
+    buf: bytes | bytearray,
+    x_byte_start: int,
+    x_byte_end: int,
+    y_start: int,
+    y_end: int,
+) -> bytearray:
+    """Extract contiguous row-major SSD1680 window bytes for [x_byte_start..x_byte_end, y_start..y_end]."""
+    out = bytearray()
+    for j in range(y_start, y_end + 1):
+        row_off = j * ROW_BYTES
+        out.extend(buf[row_off + x_byte_start : row_off + x_byte_end + 1])
+    return out
+
+
+def apply_window_bytes(
+    dst_buf: bytearray,
+    src_buf: bytes | bytearray,
+    x_byte_start: int,
+    x_byte_end: int,
+    y_start: int,
+    y_end: int,
+) -> None:
+    """Copy a tile's SSD1680 controller window bytes from src_buf into dst_buf in-place."""
+    for j in range(y_start, y_end + 1):
+        row_off = j * ROW_BYTES
+        dst_buf[row_off + x_byte_start : row_off + x_byte_end + 1] = src_buf[
+            row_off + x_byte_start : row_off + x_byte_end + 1
+        ]
+
+
+def evaluate_dirty_tiles(
+    displayed: Sequence[TileSpec] | None,
+    candidate: Sequence[TileSpec],
+    cfg: DashboardConfig,
+) -> tuple[list[TileSpec], bool]:
+    """Return (dirty_tiles, has_large_deviation) comparing candidate tiles to displayed."""
+    if displayed is None:
+        return list(candidate), True
+
+    dirty: list[TileSpec] = []
+    large = False
+    for prev, curr in zip(displayed, candidate):
+        if (curr.subtitle, curr.value_pair) == (prev.subtitle, prev.value_pair):
+            continue
+        dirty.append(curr)
+
+        if (prev.raw_value is None) != (curr.raw_value is None):
+            large = True
+            continue
+        if curr.kind == "battery_power" and curr.subtitle != prev.subtitle:
+            large = True
+            continue
+        if prev.raw_value is None or curr.raw_value is None:
+            continue
+
+        delta = abs(curr.raw_value - prev.raw_value)
+        if curr.kind in ("power", "battery_power"):
+            if delta >= cfg.fast_delta_w:
+                large = True
+            elif delta >= 50.0 and (delta / max(abs(prev.raw_value), 1.0)) >= cfg.fast_delta_pct:
+                large = True
+        elif curr.kind == "soc":
+            if delta >= cfg.fast_delta_soc:
+                large = True
+        elif curr.kind == "energy":
+            if delta >= cfg.fast_delta_kwh:
+                large = True
+
+    return dirty, large
+
+
+def should_refresh(
+    displayed: Sequence[TileSpec] | None,
+    candidate: Sequence[TileSpec],
+    poll_started_at: float,
+    last_refresh_started_at: float | None,
+    cfg: DashboardConfig,
+) -> tuple[list[TileSpec], bool, bool]:
+    """Determine (dirty_tiles, should_draw, is_full_initial) for this poll tick."""
+    dirty, large = evaluate_dirty_tiles(displayed, candidate, cfg)
+    if displayed is None or last_refresh_started_at is None:
+        return dirty, True, True
+    if not dirty:
+        return dirty, False, False
+
+    min_interval = cfg.fast_refresh_interval if large else cfg.normal_refresh_interval
+    elapsed = poll_started_at - last_refresh_started_at
+    if elapsed + 0.08 >= min_interval:
+        return dirty, True, False
+    return dirty, False, False
+
+
+def _save_png_atomic(image: Image.Image, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    image.save(tmp, format="PNG")
+    os.replace(tmp, path)
+
+
+class EpaperDisplay:
+    """Manages the 1-bit canvas, SSD1680 partial window driver, and atomic PNG preview."""
+
+    def __init__(self, cfg: DashboardConfig) -> None:
+        self.cfg = cfg
+        self.canvas: Image.Image = Image.new("1", (WIDTH, HEIGHT), 1)
+        self.prev_buf: bytearray | None = None
+        self.partial_count = 0
+        self._epd = None
+        self._sleeping = False
+
+        if not cfg.preview_only:
+            from waveshare_epd import epd2in7_V2
+
+            self._epd = epd2in7_V2.EPD()
+
+    def _getbuffer(self, image: Image.Image) -> bytearray:
+        if self._epd is not None:
+            return self._epd.getbuffer(image)
+        from waveshare_epd import epd2in7_V2
+
+        return epd2in7_V2.EPD().getbuffer(image)
+
+    def _maybe_save_png(self) -> None:
+        if self.cfg.save_output_png:
+            _save_png_atomic(self.canvas, self.cfg.output_png_path)
+
+    def show_full(self, tiles: Sequence[TileSpec]) -> None:
+        """Redraw all 8 tiles and push a full anti-ghosting base refresh."""
+        fresh = Image.new("1", (WIDTH, HEIGHT), 1)
+        draw = ImageDraw.Draw(fresh)
+        for tile in tiles:
+            draw_tile(draw, tile)
+        self.canvas = fresh
+        new_buf = self._getbuffer(self.canvas)
+
+        if self._epd is not None:
+            self._sleeping = False
+            self._epd.init()
+            self._epd.display_Base(new_buf)
+
+        self.prev_buf = bytearray(new_buf)
+        self.partial_count = 0
+        self._maybe_save_png()
+
+    def show_partial(self, dirty_tiles: Sequence[TileSpec], all_tiles: Sequence[TileSpec]) -> None:
+        """Update only dirty tiles via a single SSD1680 partial display cycle."""
+        if not dirty_tiles:
+            return
+        if self.prev_buf is None or (
+            self.cfg.full_refresh_every > 0
+            and self.partial_count >= self.cfg.full_refresh_every
+        ):
+            self.show_full(all_tiles)
+            return
+
+        draw = ImageDraw.Draw(self.canvas)
+        for tile in dirty_tiles:
+            draw_tile(draw, tile)
+
+        new_buf = self._getbuffer(self.canvas)
+
+        if self._epd is not None:
+            self._sleeping = False
+            epd = self._epd
+            epd.reset()
+            epd.ReadBusy()
+            epd.send_command(0x3C)
+            epd.send_data(0x80)
+            epd.send_command(0x11)
+            epd.send_data(0x03)
+
+            for tile in dirty_tiles:
+                xb0, xb1, ys, ye = tile_controller_window(tile.col, tile.row)
+                old_chunk = extract_window_bytes(self.prev_buf, xb0, xb1, ys, ye)
+                new_chunk = extract_window_bytes(new_buf, xb0, xb1, ys, ye)
+
+                epd.send_command(0x44)
+                epd.send_data(xb0)
+                epd.send_data(xb1)
+
+                epd.send_command(0x45)
+                epd.send_data(ys & 0xFF)
+                epd.send_data((ys >> 8) & 0x01)
+                epd.send_data(ye & 0xFF)
+                epd.send_data((ye >> 8) & 0x01)
+
+                epd.send_command(0x4E)
+                epd.send_data(xb0)
+                epd.send_command(0x4F)
+                epd.send_data(ys & 0xFF)
+                epd.send_data((ys >> 8) & 0x01)
+                epd.send_command(0x26)
+                epd.send_data_bulk(old_chunk)
+
+                epd.send_command(0x4E)
+                epd.send_data(xb0)
+                epd.send_command(0x4F)
+                epd.send_data(ys & 0xFF)
+                epd.send_data((ys >> 8) & 0x01)
+                epd.send_command(0x24)
+                epd.send_data_bulk(new_chunk)
+
+                apply_window_bytes(self.prev_buf, new_buf, xb0, xb1, ys, ye)
+
+            epd.TurnOnDisplay_Partial()
+        else:
+            for tile in dirty_tiles:
+                xb0, xb1, ys, ye = tile_controller_window(tile.col, tile.row)
+                apply_window_bytes(self.prev_buf, new_buf, xb0, xb1, ys, ye)
+
+        self.partial_count += 1
+        self._maybe_save_png()
+
+    def show_error(self, message: str) -> None:
+        """Render a full-screen offline message."""
+        self.canvas = render_error(message)
+        new_buf = self._getbuffer(self.canvas)
+        if self._epd is not None:
+            self._sleeping = False
+            self._epd.init()
+            self._epd.display_Base(new_buf)
+        self.prev_buf = bytearray(new_buf)
+        self.partial_count = 0
+        self._maybe_save_png()
+
+    def close(self) -> None:
+        if self._epd is not None and not self._sleeping:
+            try:
+                self._epd.sleep()
+            except Exception:
+                logger.exception("Failed to put e-Paper display to sleep")
+            self._sleeping = True
+
+
+def _sample_metrics() -> SolarMetrics:
+    return SolarMetrics(
+        timestamp=time.time(),
+        home_power=1240,
+        solar_power=3420,
+        battery_charging_power=2100,
+        battery_discharging_power=0,
+        battery_soc=68.0,
+        home_energy_today=8.4,
+        solar_energy_today=14.2,
+        grid_import_today=1.6,
+        grid_export_today=0.4,
+    )
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Sungrow-RPI e-Paper solar dashboard")
+    parser.add_argument("--once", action="store_true", help="Poll once, render, and exit")
+    parser.add_argument("--preview", action="store_true", help="Skip e-Paper hardware; write PNG only")
+    parser.add_argument("--host", help="Override SUNGROW_HOST")
+    parser.add_argument("--port", type=int, help="Override SUNGROW_PORT (default 502)")
+    parser.add_argument("--unit-id", help="Override SUNGROW_UNIT_ID (or 'auto')")
+    parser.add_argument(
+        "--render-sample",
+        action="store_true",
+        help="Render a sample frame to output.png without connecting to an inverter",
+    )
+    return parser.parse_args(argv)
+
+
+def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
+    """Run the 2s Modbus poll & 2s/4s adaptive e-Paper refresh loop."""
+    if not cfg.host:
+        logger.error("SUNGROW_HOST is not set. Configure .env or pass --host.")
+        return 2
+
+    poller = SungrowPoller(
+        host=cfg.host,
+        port=cfg.port,
+        unit_id=cfg.unit_id or None,
+        timezone=cfg.timezone,
+        state_path=cfg.state_path,
+    )
+    display = EpaperDisplay(cfg)
+    stop_requested = False
+
+    def _handle_sig(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    displayed_tiles: list[TileSpec] | None = None
+    last_refresh_started_at: float | None = None
+    first_error_at: float | None = None
+    error_shown = False
+
+    try:
+        while not stop_requested:
+            poll_started = time.monotonic()
+            try:
+                metrics = poller.poll(now_monotonic=poll_started)
+            except (OSError, ConnectionError, ValueError) as exc:
+                logger.warning("Modbus poll failed: %s", exc)
+                if first_error_at is None:
+                    first_error_at = poll_started
+                if not error_shown and (poll_started - first_error_at) >= cfg.error_timeout_seconds:
+                    display.show_error(f"Inverter unreachable at {cfg.host}:{cfg.port}")
+                    displayed_tiles = None
+                    last_refresh_started_at = None
+                    error_shown = True
+                if once:
+                    return 1
+            else:
+                first_error_at = None
+                candidate = build_tiles(metrics)
+                if error_shown:
+                    display.show_full(candidate)
+                    displayed_tiles = candidate
+                    last_refresh_started_at = poll_started
+                    error_shown = False
+                else:
+                    dirty, do_draw, is_full = should_refresh(
+                        displayed_tiles,
+                        candidate,
+                        poll_started,
+                        last_refresh_started_at,
+                        cfg,
+                    )
+                    if do_draw:
+                        t_draw0 = time.monotonic()
+                        if is_full:
+                            display.show_full(candidate)
+                            mode = "full"
+                            changed_summary = "all 8 tiles"
+                        else:
+                            display.show_partial(dirty, candidate)
+                            mode = "partial"
+                            changed_summary = ", ".join(
+                                f"{t.title}({t.row},{t.col})={t.value_pair[0]}{t.value_pair[1]}"
+                                for t in dirty
+                            )
+                        draw_ms = (time.monotonic() - t_draw0) * 1000.0
+                        logger.info(
+                            "Display %s refresh in %.0f ms [%s]",
+                            mode,
+                            draw_ms,
+                            changed_summary,
+                        )
+                        displayed_tiles = candidate
+                        last_refresh_started_at = poll_started
+
+                if once:
+                    return 0
+
+            if stop_requested:
+                break
+            sleep_for = cfg.poll_interval - (time.monotonic() - poll_started)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+        return 0
+    finally:
+        poller.close()
+        display.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    args = parse_args(argv)
+    cfg = load_config(args)
+
+    if args.render_sample:
+        img = render(_sample_metrics())
+        _save_png_atomic(img, cfg.output_png_path)
+        logger.info("Rendered sample dashboard to %s", cfg.output_png_path)
+        return 0
+
+    return run_loop(cfg, once=args.once)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
