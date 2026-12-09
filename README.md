@@ -11,12 +11,12 @@ Full-screen black/white flashes on every update wear an e-paper panel and are di
 ![SSD1680 adaptive partial refresh](docs/images/live-partial-refresh.gif)
 
 - **Dual-cadence Modbus polling**: Instantaneous power registers (`MPPT 1+2`, `Load`, `Battery`, `SoC`) are polled every **2 seconds**; `0.1 kWh` daily and cumulative energy counters are polled every **10 seconds**. Requests run over a persistent TCP socket with a **12 ms** inter-frame gap so the WiNet-S dongle remains responsive.
-- **Tile-level dirty tracking & SSD1680 sub-windows**: Each of the 8 tiles (`66×88` pixels) is compared against the last displayed `(subtitle, value, unit)` tuple. Unchanged tiles, borders, and headers are skipped. Only changed tiles are redrawn and written to byte-aligned `0x44`/`0x45` RAM sub-windows (`9 bytes × 64 rows = 576 bytes` per tile into `0x26` old-RAM and `0x24` new-RAM), followed by a single partial display update (`0x22 -> 0xFF`) that completes in **~635 ms** on a Raspberry Pi 4 (versus **~2.5 s** for a full-screen refresh).
+- **Tile-level dirty tracking & glyph-level pre-clear**: Each of the 8 tiles (`66×88` pixels) is compared against the last displayed `(subtitle, value, unit)` tuple. Unchanged tiles, borders, and headers are skipped. Only changed tiles are written to byte-aligned `0x44`/`0x45` RAM sub-windows (`9 bytes × 64 rows = 576 bytes` per tile). When existing glyphs change, Pass 1 clears only the changed glyph runs to white (`0 -> 1`) while keeping unchanged digits, borders, and titles untouched (`0x26 == 0x24`), followed by Pass 2 writing the new glyphs onto clean white (`1 -> 0`) and syncing both `0x26`/`0x24` RAM planes (`0x26 == 0x24 == new_buf`).
 - **2s / 4s adaptive rate limit**:
   - **2s fast path**: Triggers on power jumps `>= 250 W` (or `>= 50 W` and `>= 20%`), battery direction flips (`CAR ↔ SCA`), SoC changes `>= 1%`, energy jumps `>= 0.5 kWh`, or transitions to/from `--`.
   - **4s normal path**: Smaller fluctuations coalesce to at most one partial refresh every 4 seconds.
   - **Zero change**: Sends zero SPI traffic.
-- **Anti-ghosting & deep sleep**: Executes a clean full base refresh (`display_Base`) on startup, upon recovery from an offline error screen, and every **120** partial updates (`FULL_REFRESH_EVERY`). On `SIGTERM` or `SIGINT`, the SSD1680 is put into deep sleep (`0x10`) and GPIO power is turned off.
+- **Anti-ghosting & deep sleep**: Executes a fast base refresh (`display_Fast_Base`, clearing `0x1A` temperature override and restoring internal temperature sensing `0x18 -> 0x80` afterwards) every **45** partial updates (`FAST_CLEAN_EVERY`), and a full base refresh (`display_Base`) on startup, upon recovery from an offline error screen, and every **180** partial updates (`FULL_REFRESH_EVERY`). On `SIGTERM` or `SIGINT`, the SSD1680 is put into deep sleep (`0x10`) and GPIO power is turned off.
 
 ## Display Layout & Operating States
 
@@ -121,7 +121,8 @@ CLI flags: `--once` (poll once and exit), `--preview` (skip SPI/GPIO and write P
 | `FAST_DELTA_PCT` | `0.20` | Relative power delta (`20%` when delta `>= 50 W`) triggering fast refresh |
 | `FAST_DELTA_SOC` | `1.0` | SoC `%` delta threshold triggering fast refresh |
 | `FAST_DELTA_KWH` | `0.5` | Energy `kWh` delta threshold triggering fast refresh |
-| `FULL_REFRESH_EVERY` | `120` | Partial refreshes before a full anti-ghosting base refresh (`0` disables) |
+| `FAST_CLEAN_EVERY` | `45` | Partial refreshes before a fast base refresh (`0` disables) |
+| `FULL_REFRESH_EVERY` | `180` | Partial refreshes before a full anti-ghosting base refresh (`0` disables) |
 | `PREVIEW_ONLY` | `false` | If `true`, skip e-Paper hardware and render PNG only |
 | `SAVE_OUTPUT_PNG` | `true` | Atomically write `OUTPUT_PNG_PATH` after each display update |
 | `OUTPUT_PNG_PATH` | `output.png` | Output PNG path (relative to repo root or absolute) |

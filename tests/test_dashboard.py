@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
+from typing import Any
 import unittest
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw
@@ -198,6 +201,523 @@ class PartialWindowSliceTests(unittest.TestCase):
 
         self.assertEqual(len(patched_buf), 5808)
         self.assertEqual(patched_buf, expected_full_buf)
+
+
+def _find_ink_runs_x(canvas: Image.Image, x0: int, x1: int, y0: int, y1: int) -> list[tuple[int, int]]:
+    px = canvas.load()
+    runs: list[tuple[int, int]] = []
+    rx: int | None = None
+    for cx in range(x0, x1 + 1):
+        has_ink = any(px[cx, cy] == 0 for cy in range(y0, y1 + 1))
+        if has_ink and rx is None:
+            rx = cx
+        elif not has_ink and rx is not None:
+            runs.append((rx, cx - 1))
+            rx = None
+    if rx is not None:
+        runs.append((rx, x1))
+    return runs
+
+
+def _ram_bit(buf: bytes | bytearray, lx: int, ly: int) -> int:
+    """Return 0 (black) or 1 (white) at logical 264x176 pixel (lx, ly) in SSD1680 RAM."""
+    x_byte = ly >> 3
+    bit_mask = 0x80 >> (ly & 7)
+    ram_y = dashboard.WIDTH - 1 - lx
+    return 1 if (buf[x_byte + ram_y * dashboard.ROW_BYTES] & bit_mask) else 0
+
+
+class _MockSSD1680Config:
+    """Hardware-level SSD1680 SPI/GPIO simulator supporting static and ping-pong RAM modes."""
+
+    RST_PIN = 17
+    DC_PIN = 25
+    CS_PIN = 8
+    BUSY_PIN = 24
+    PWR_PIN = 18
+
+    def __init__(self, ping_pong: bool = False) -> None:
+        self.ping_pong = ping_pong
+        self.ram_24 = bytearray([0xFF] * 5808)
+        self.ram_26 = bytearray([0xFF] * 5808)
+        self.reset_count = 0
+        self.swreset_count = 0
+        self.activations: list[dict[str, Any]] = []
+        self.command_history: list[tuple[int, list[int]]] = []
+        self._pins = {self.RST_PIN: 1, self.DC_PIN: 0, self.BUSY_PIN: 0, self.PWR_PIN: 0}
+        self._current_cmd: int | None = None
+        self._por_reset()
+
+    def _por_reset(self) -> None:
+        self.reg_11 = 0x03
+        self.reg_18 = 0x48  # POR default: external temperature sensor
+        self.reg_3C = 0x00
+        self.reg_22 = 0x00
+        self.reg_1A: tuple[int, int] | None = None
+        self.x_start, self.x_end = 0x00, 0x0F
+        self.y_start, self.y_end = 0x0000, 0x0127
+        self.x_cursor, self.y_cursor = 0, 0
+
+    def module_init(self) -> int:
+        self._pins[self.PWR_PIN] = 1
+        return 0
+
+    def module_exit(self) -> None:
+        self._pins[self.PWR_PIN] = 0
+
+    def delay_ms(self, _delaytime: float) -> None:
+        pass
+
+    def digital_read(self, pin: int) -> int:
+        return self._pins.get(pin, 0)
+
+    def digital_write(self, pin: int, value: int) -> None:
+        prev = self._pins.get(pin, 1)
+        self._pins[pin] = value
+        if pin == self.RST_PIN and prev == 1 and value == 0:
+            self.reset_count += 1
+            self._por_reset()
+
+    def _apply_cmd_data(self, cmd: int, data_bytes: list[int]) -> None:
+        if cmd == 0x11 and len(data_bytes) == 1:
+            self.reg_11 = data_bytes[0]
+        elif cmd == 0x18 and len(data_bytes) == 1:
+            self.reg_18 = data_bytes[0]
+        elif cmd == 0x1A and len(data_bytes) == 2:
+            self.reg_1A = (data_bytes[0], data_bytes[1])
+        elif cmd == 0x22 and len(data_bytes) == 1:
+            self.reg_22 = data_bytes[0]
+        elif cmd == 0x3C and len(data_bytes) == 1:
+            self.reg_3C = data_bytes[0]
+        elif cmd == 0x44 and len(data_bytes) == 2:
+            self.x_start, self.x_end = data_bytes[0], data_bytes[1]
+        elif cmd == 0x45 and len(data_bytes) == 4:
+            self.y_start = data_bytes[0] | ((data_bytes[1] & 0x01) << 8)
+            self.y_end = data_bytes[2] | ((data_bytes[3] & 0x01) << 8)
+        elif cmd == 0x4E and len(data_bytes) == 1:
+            self.x_cursor = data_bytes[0]
+        elif cmd == 0x4F and len(data_bytes) == 2:
+            self.y_cursor = data_bytes[0] | ((data_bytes[1] & 0x01) << 8)
+
+    def _write_ram(self, target: bytearray, payload: bytes | bytearray | list[int]) -> None:
+        if self.reg_11 != 0x03:
+            raise AssertionError(f"Unexpected entry mode 0x{self.reg_11:02X} before RAM write")
+        for b in payload:
+            if not (self.x_start <= self.x_cursor <= self.x_end < 22):
+                raise AssertionError(
+                    f"X cursor {self.x_cursor} out of window [{self.x_start}..{self.x_end}]"
+                )
+            if not (self.y_start <= self.y_cursor <= self.y_end < 264):
+                raise AssertionError(
+                    f"Y cursor {self.y_cursor} out of window [{self.y_start}..{self.y_end}]"
+                )
+            target[self.y_cursor * 22 + self.x_cursor] = b & 0xFF
+            self.x_cursor += 1
+            if self.x_cursor > self.x_end:
+                self.x_cursor = self.x_start
+                self.y_cursor += 1
+                if self.y_cursor > self.y_end:
+                    self.y_cursor = self.y_start
+
+    def spi_writebyte(self, data: list[int] | bytes | bytearray) -> None:
+        self.spi_writebyte2(data)
+
+    def spi_writebyte2(self, data: list[int] | bytes | bytearray) -> None:
+        if self._pins[self.DC_PIN] == 0:
+            for cmd in data:
+                self._current_cmd = cmd
+                self.command_history.append((cmd, []))
+                if cmd == 0x12:
+                    self.swreset_count += 1
+                    self._por_reset()
+                elif cmd == 0x20:
+                    if self.reg_22 in (0xF7, 0xC7, 0xFF):
+                        self.activations.append(
+                            {
+                                "mode": self.reg_22,
+                                "ram_26": bytes(self.ram_26),
+                                "ram_24": bytes(self.ram_24),
+                                "reg_18": self.reg_18,
+                                "reg_3C": self.reg_3C,
+                                "reg_1A": self.reg_1A,
+                                "reg_11": self.reg_11,
+                            }
+                        )
+                        if self.ping_pong:
+                            self.ram_24, self.ram_26 = self.ram_26, self.ram_24
+        else:
+            if self._current_cmd == 0x24:
+                self._write_ram(self.ram_24, data)
+            elif self._current_cmd == 0x26:
+                self._write_ram(self.ram_26, data)
+            elif self._current_cmd is not None:
+                cmd, args = self.command_history[-1]
+                args.extend(data)
+                self._apply_cmd_data(cmd, args)
+
+
+class PreclearCanvasTests(unittest.TestCase):
+    def _draw_single(self, tile: dashboard.TileSpec) -> Image.Image:
+        canvas = Image.new("1", (dashboard.WIDTH, dashboard.HEIGHT), 1)
+        draw = ImageDraw.Draw(canvas)
+        dashboard.draw_tile(draw, tile)
+        return canvas
+
+    def test_preclear_1_2_kw_to_1_3_kw_clears_only_digit_2(self) -> None:
+        old_tile = dashboard.TileSpec(1, 0, "SOLAR", "MPPT 1+2", ("1.2", "kW"), 1200.0, "power")
+        new_tile = dashboard.TileSpec(1, 0, "SOLAR", "MPPT 1+2", ("1.3", "kW"), 1300.0, "power")
+
+        old_canvas = self._draw_single(old_tile)
+        new_canvas = self._draw_single(new_tile)
+        clear_canvas = dashboard.build_preclear_canvas(old_canvas, new_canvas, [new_tile])
+
+        old_px = old_canvas.load()
+        clr_px = clear_canvas.load()
+        x = new_tile.col * dashboard.CELL_W
+        y = new_tile.row * dashboard.CELL_H
+
+        # Borders stay black (0)
+        for bx in range(x, x + dashboard.CELL_W):
+            self.assertEqual(clr_px[bx, y], 0)
+            self.assertEqual(clr_px[bx, y + dashboard.CELL_H - 1], 0)
+        for by in range(y, y + dashboard.CELL_H):
+            self.assertEqual(clr_px[x, by], 0)
+            self.assertEqual(clr_px[x + dashboard.CELL_W - 1, by], 0)
+
+        # Title ("SOLAR"), Subtitle ("MPPT 1+2"), and Unit ("kW") keep all ink black
+        for band_y0, band_y1 in ((y + 1, y + 19), (y + 20, y + 33), (y + 68, y + 86)):
+            ink_points = [
+                (cx, cy)
+                for cx in range(x + 1, x + dashboard.CELL_W - 1)
+                for cy in range(band_y0, band_y1 + 1)
+                if old_px[cx, cy] == 0
+            ]
+            self.assertGreater(len(ink_points), 0)
+            for cx, cy in ink_points:
+                self.assertEqual(clr_px[cx, cy], 0)
+
+        # Value band ("1.2"): runs for '1', '.', '2' -> '1.' preserved, '2' cleared to white
+        val_runs = _find_ink_runs_x(old_canvas, x + 1, x + dashboard.CELL_W - 2, y + 34, y + 67)
+        self.assertEqual(len(val_runs), 3)
+        for rx0, rx1 in val_runs[:2]:  # '1' and '.'
+            for cx in range(rx0, rx1 + 1):
+                for cy in range(y + 34, y + 68):
+                    if old_px[cx, cy] == 0:
+                        self.assertEqual(clr_px[cx, cy], 0)
+        run2_x0, run2_x1 = val_runs[2]  # '2'
+        for cx in range(run2_x0, run2_x1 + 1):
+            for cy in range(y + 34, y + 68):
+                self.assertNotEqual(clr_px[cx, cy], 0)
+
+    def test_preclear_986_w_to_1_1_kw_clears_value_and_unit_preserves_headers_and_borders(self) -> None:
+        old_tile = dashboard.TileSpec(1, 0, "SOLAR", "MPPT 1+2", ("986", "W"), 986.0, "power")
+        new_tile = dashboard.TileSpec(1, 0, "SOLAR", "MPPT 1+2", ("1.1", "kW"), 1100.0, "power")
+
+        old_canvas = self._draw_single(old_tile)
+        new_canvas = self._draw_single(new_tile)
+        clear_canvas = dashboard.build_preclear_canvas(old_canvas, new_canvas, [new_tile])
+
+        old_px = old_canvas.load()
+        clr_px = clear_canvas.load()
+        x = new_tile.col * dashboard.CELL_W
+        y = new_tile.row * dashboard.CELL_H
+
+        # Borders stay black (0)
+        for bx in range(x, x + dashboard.CELL_W):
+            self.assertEqual(clr_px[bx, y], 0)
+            self.assertEqual(clr_px[bx, y + dashboard.CELL_H - 1], 0)
+        for by in range(y, y + dashboard.CELL_H):
+            self.assertEqual(clr_px[x, by], 0)
+            self.assertEqual(clr_px[x + dashboard.CELL_W - 1, by], 0)
+
+        # Title ("SOLAR") and Subtitle ("MPPT 1+2") keep all black pixels
+        for band_y0, band_y1 in ((y + 1, y + 19), (y + 20, y + 33)):
+            ink_points = [
+                (cx, cy)
+                for cx in range(x + 1, x + dashboard.CELL_W - 1)
+                for cy in range(band_y0, band_y1 + 1)
+                if old_px[cx, cy] == 0
+            ]
+            self.assertGreater(len(ink_points), 0)
+            for cx, cy in ink_points:
+                self.assertEqual(clr_px[cx, cy], 0)
+
+        # Both value ("986") and unit ("W") are completely cleared to white
+        self.assertTrue(
+            any(
+                old_px[cx, cy] == 0
+                for cx in range(x + 1, x + dashboard.CELL_W - 1)
+                for cy in range(y + 34, y + 68)
+            )
+        )
+        self.assertTrue(
+            any(
+                old_px[cx, cy] == 0
+                for cx in range(x + 1, x + dashboard.CELL_W - 1)
+                for cy in range(y + 68, y + 87)
+            )
+        )
+        for cx in range(x + 1, x + dashboard.CELL_W - 1):
+            for cy in range(y + 34, y + 87):
+                self.assertNotEqual(clr_px[cx, cy], 0)
+
+
+class ConfigAndCadenceTests(unittest.TestCase):
+    def test_config_defaults_and_env_loading(self) -> None:
+        cfg_default = dashboard.DashboardConfig()
+        self.assertEqual(cfg_default.fast_clean_every, 45)
+        self.assertEqual(cfg_default.full_refresh_every, 180)
+
+        with mock.patch.dict(
+            os.environ,
+            {"FAST_CLEAN_EVERY": "0", "FULL_REFRESH_EVERY": "90"},
+            clear=False,
+        ):
+            cfg_env = dashboard.load_config()
+            self.assertEqual(cfg_env.fast_clean_every, 0)
+            self.assertEqual(cfg_env.full_refresh_every, 90)
+
+    def test_periodic_fast_and_full_cadence_in_preview_mode(self) -> None:
+        cfg = dashboard.DashboardConfig(
+            preview_only=True,
+            save_output_png=False,
+            fast_clean_every=2,
+            full_refresh_every=5,
+        )
+        disp = dashboard.EpaperDisplay(cfg)
+        base_metrics = SolarMetrics(0.0, 800, 1200, 300, 0, 50.0, 5.0, 8.0, 1.0, 2.0)
+        tiles0 = dashboard.build_tiles(base_metrics)
+        self.assertEqual(disp.show_full(tiles0), "full")
+        self.assertEqual(disp.partial_count, 0)
+
+        def step(home_w: int) -> str:
+            t = dashboard.build_tiles(
+                SolarMetrics(1.0, home_w, 1200, 300, 0, 50.0, 5.0, 8.0, 1.0, 2.0)
+            )
+            return disp.show_partial([t[0]], t)
+
+        self.assertEqual(step(810), "partial-clean")
+        self.assertEqual(disp.partial_count, 1)
+        self.assertEqual(step(820), "partial-clean")
+        self.assertEqual(disp.partial_count, 2)
+        self.assertEqual(step(830), "fast")
+        self.assertEqual(disp.partial_count, 3)
+        self.assertEqual(step(840), "partial-clean")
+        self.assertEqual(disp.partial_count, 4)
+        self.assertEqual(step(850), "fast")
+        self.assertEqual(disp.partial_count, 5)
+        self.assertEqual(step(860), "full")
+        self.assertEqual(disp.partial_count, 0)
+
+    def test_single_pass_partial_when_only_new_ink_added(self) -> None:
+        mock_cfg = _MockSSD1680Config(ping_pong=True)
+        cfg = dashboard.DashboardConfig(preview_only=False, save_output_png=False)
+        with mock.patch("waveshare_epd.epd2in7_V2.epdconfig", mock_cfg):
+            disp = dashboard.EpaperDisplay(cfg)
+            t0 = [
+                dashboard.TileSpec(2, 0, "BATT.", "", ("1.0", "kW"), 1000.0, "battery_power")
+            ]
+            t1 = [
+                dashboard.TileSpec(2, 0, "BATT.", "CAR", ("1.0", "kW"), 1000.0, "battery_power")
+            ]
+            self.assertEqual(disp.show_full(t0), "full")
+            acts_before = len(mock_cfg.activations)
+            self.assertEqual(disp.show_partial(t1, t1), "partial")
+            self.assertEqual(len(mock_cfg.activations) - acts_before, 1)
+            self.assertEqual(mock_cfg.ram_24, mock_cfg.ram_26)
+            self.assertEqual(mock_cfg.ram_24, disp._getbuffer(disp.canvas))
+
+
+class SSD1680DualRamStateMachineTests(unittest.TestCase):
+    def _metrics(self, home: int, solar: int) -> SolarMetrics:
+        return SolarMetrics(0.0, home, solar, 500, 0, 68.0, 8.4, 14.2, 1.6, 0.4)
+
+    def _assert_idle_tiles_unchanged_in_ram(
+        self,
+        snap: dict[str, Any],
+        dirty_coords: set[tuple[int, int]],
+    ) -> None:
+        dirty_byte_indices: set[int] = set()
+        for col, row in dirty_coords:
+            xb0, xb1, ys, ye = dashboard.tile_controller_window(col, row)
+            for j in range(ys, ye + 1):
+                row_off = j * dashboard.ROW_BYTES
+                for b in range(xb0, xb1 + 1):
+                    dirty_byte_indices.add(row_off + b)
+
+        for row in range(dashboard.ROWS):
+            for col in range(dashboard.COLS):
+                if (col, row) in dirty_coords:
+                    continue
+                xb0, xb1, ys, ye = dashboard.tile_controller_window(col, row)
+                c26 = dashboard.extract_window_bytes(snap["ram_26"], xb0, xb1, ys, ye)
+                c24 = dashboard.extract_window_bytes(snap["ram_24"], xb0, xb1, ys, ye)
+                self.assertEqual(
+                    c26,
+                    c24,
+                    f"Idle tile ({col}, {row}) had ram_26 != ram_24 during TurnOnDisplay_Partial",
+                )
+
+        for idx in range(5808):
+            if idx not in dirty_byte_indices:
+                self.assertEqual(
+                    snap["ram_26"][idx],
+                    snap["ram_24"][idx],
+                    f"Non-dirty byte {idx} had ram_26 != ram_24 during TurnOnDisplay_Partial",
+                )
+
+    def test_dual_ram_invariants_static_and_ping_pong(self) -> None:
+        epd_ref = EPD()
+        for ping_pong in (False, True):
+            with self.subTest(ping_pong=ping_pong):
+                mock_cfg = _MockSSD1680Config(ping_pong=ping_pong)
+                cfg = dashboard.DashboardConfig(
+                    preview_only=False,
+                    save_output_png=False,
+                    fast_clean_every=45,
+                    full_refresh_every=180,
+                )
+                with mock.patch("waveshare_epd.epd2in7_V2.epdconfig", mock_cfg):
+                    disp = dashboard.EpaperDisplay(cfg)
+
+                    # 1. show_full
+                    tiles0 = dashboard.build_tiles(self._metrics(home=800, solar=1200))
+                    self.assertEqual(disp.show_full(tiles0), "full")
+                    expected0 = bytes(epd_ref.getbuffer(dashboard.render(self._metrics(home=800, solar=1200))))
+                    self.assertEqual(len(expected0), 5808)
+                    self.assertEqual(bytes(mock_cfg.ram_24), expected0)
+                    self.assertEqual(bytes(mock_cfg.ram_26), expected0)
+                    self.assertEqual(mock_cfg.activations[-1]["mode"], 0xF7)
+                    self.assertEqual(mock_cfg.activations[-1]["reg_18"], 0x80)
+                    self.assertEqual(mock_cfg.activations[-1]["reg_3C"], 0x05)
+
+                    # 2. show_partial: Tile A (SOLAR col=1, row=0) "1.2" kW -> "1.3" kW
+                    tiles1 = dashboard.build_tiles(self._metrics(home=800, solar=1300))
+                    tile_a1 = tiles1[1]
+                    old_canvas_a = disp.canvas.copy()
+                    resets_before = mock_cfg.reset_count
+                    acts_before = len(mock_cfg.activations)
+                    cmds_before = len(mock_cfg.command_history)
+
+                    self.assertEqual(disp.show_partial([tile_a1], tiles1), "partial-clean")
+                    self.assertEqual(mock_cfg.reset_count, resets_before)
+                    new_cmds = mock_cfg.command_history[cmds_before:]
+                    self.assertIn((0x18, [0x80]), new_cmds)
+                    self.assertIn((0x3C, [0x80]), new_cmds)
+
+                    step2_acts = mock_cfg.activations[acts_before:]
+                    self.assertEqual(len(step2_acts), 2)
+                    pass1, pass2 = step2_acts
+                    for snap in (pass1, pass2):
+                        self.assertEqual(snap["mode"], 0xFF)
+                        self.assertEqual(snap["reg_18"], 0x80)
+                        self.assertEqual(snap["reg_3C"], 0x80)
+                        self.assertIsNone(snap["reg_1A"])
+                        self._assert_idle_tiles_unchanged_in_ram(snap, {(1, 0)})
+
+                    # Verify Pass 1 & Pass 2 glyph-level pixel transitions in Tile A
+                    ax = tile_a1.col * dashboard.CELL_W
+                    ay = tile_a1.row * dashboard.CELL_H
+                    old_px_a = old_canvas_a.load()
+                    new_px_a = disp.canvas.load()
+                    val_runs = _find_ink_runs_x(
+                        old_canvas_a, ax + 1, ax + dashboard.CELL_W - 2, ay + 34, ay + 67
+                    )
+                    self.assertEqual(len(val_runs), 3)
+                    # Leading "1." stays 0V (ram_26 == ram_24 == 0) in Pass 1 and Pass 2
+                    for rx0, rx1 in val_runs[:2]:
+                        for cx in range(rx0, rx1 + 1):
+                            for cy in range(ay + 34, ay + 68):
+                                if old_px_a[cx, cy] == 0:
+                                    self.assertEqual(_ram_bit(pass1["ram_26"], cx, cy), 0)
+                                    self.assertEqual(_ram_bit(pass1["ram_24"], cx, cy), 0)
+                                    self.assertEqual(_ram_bit(pass2["ram_26"], cx, cy), 0)
+                                    self.assertEqual(_ram_bit(pass2["ram_24"], cx, cy), 0)
+                    # Changed digit "2" transitions 0 -> 1 in Pass 1
+                    r2_x0, r2_x1 = val_runs[2]
+                    cleared_pixels = [
+                        (cx, cy)
+                        for cx in range(r2_x0, r2_x1 + 1)
+                        for cy in range(ay + 34, ay + 68)
+                        if old_px_a[cx, cy] == 0
+                    ]
+                    self.assertGreater(len(cleared_pixels), 0)
+                    for cx, cy in cleared_pixels:
+                        self.assertEqual(_ram_bit(pass1["ram_26"], cx, cy), 0)
+                        self.assertEqual(_ram_bit(pass1["ram_24"], cx, cy), 1)
+                    # New ink of "3" transitions 1 -> 0 in Pass 2
+                    new_digit_pixels = [
+                        (cx, cy)
+                        for cx in range(r2_x0, r2_x1 + 1)
+                        for cy in range(ay + 34, ay + 68)
+                        if new_px_a[cx, cy] == 0
+                    ]
+                    self.assertGreater(len(new_digit_pixels), 0)
+                    for cx, cy in new_digit_pixels:
+                        self.assertEqual(_ram_bit(pass2["ram_26"], cx, cy), 1)
+                        self.assertEqual(_ram_bit(pass2["ram_24"], cx, cy), 0)
+
+                    expected1 = bytes(epd_ref.getbuffer(dashboard.render(self._metrics(home=800, solar=1300))))
+                    self.assertEqual(bytes(mock_cfg.ram_24), expected1)
+                    self.assertEqual(bytes(mock_cfg.ram_26), expected1)
+
+                    # 3. show_partial: Tile B (CASA col=0, row=0) "800" W -> "950" W while Tile A is idle
+                    tiles2 = dashboard.build_tiles(self._metrics(home=950, solar=1300))
+                    tile_b2 = tiles2[0]
+                    resets_before = mock_cfg.reset_count
+                    acts_before = len(mock_cfg.activations)
+                    cmds_before = len(mock_cfg.command_history)
+
+                    self.assertEqual(disp.show_partial([tile_b2], tiles2), "partial-clean")
+                    self.assertEqual(mock_cfg.reset_count, resets_before)
+                    new_cmds = mock_cfg.command_history[cmds_before:]
+                    self.assertIn((0x18, [0x80]), new_cmds)
+                    self.assertIn((0x3C, [0x80]), new_cmds)
+                    for snap in mock_cfg.activations[acts_before:]:
+                        self.assertEqual(snap["mode"], 0xFF)
+                        self.assertEqual(snap["reg_18"], 0x80)
+                        self.assertEqual(snap["reg_3C"], 0x80)
+                        self._assert_idle_tiles_unchanged_in_ram(snap, {(0, 0)})
+
+                    expected2 = bytes(epd_ref.getbuffer(dashboard.render(self._metrics(home=950, solar=1300))))
+                    self.assertEqual(bytes(mock_cfg.ram_24), expected2)
+                    self.assertEqual(bytes(mock_cfg.ram_26), expected2)
+
+                    # 4. show_fast
+                    acts_before = len(mock_cfg.activations)
+                    self.assertEqual(disp.show_fast(tiles2), "fast")
+                    fast_acts = mock_cfg.activations[acts_before:]
+                    self.assertEqual(len(fast_acts), 1)
+                    self.assertEqual(fast_acts[0]["mode"], 0xC7)
+                    self.assertEqual(fast_acts[0]["reg_1A"], (0x64, 0x00))
+                    self.assertIsNone(mock_cfg.reg_1A)
+                    self.assertEqual(mock_cfg.reg_18, 0x80)
+                    self.assertEqual(mock_cfg.reg_3C, 0x80)
+                    self.assertEqual(bytes(mock_cfg.ram_24), expected2)
+                    self.assertEqual(bytes(mock_cfg.ram_26), expected2)
+
+                    # 5. show_partial after show_fast: Tile A "1.3" kW -> "1.4" kW
+                    tiles3 = dashboard.build_tiles(self._metrics(home=950, solar=1400))
+                    tile_a3 = tiles3[1]
+                    resets_before = mock_cfg.reset_count
+                    acts_before = len(mock_cfg.activations)
+                    cmds_before = len(mock_cfg.command_history)
+
+                    self.assertEqual(disp.show_partial([tile_a3], tiles3), "partial-clean")
+                    self.assertEqual(mock_cfg.reset_count, resets_before)
+                    new_cmds = mock_cfg.command_history[cmds_before:]
+                    self.assertIn((0x18, [0x80]), new_cmds)
+                    self.assertIn((0x3C, [0x80]), new_cmds)
+                    for snap in mock_cfg.activations[acts_before:]:
+                        self.assertEqual(snap["mode"], 0xFF)
+                        self.assertEqual(snap["reg_18"], 0x80)
+                        self.assertEqual(snap["reg_3C"], 0x80)
+                        self.assertIsNone(snap["reg_1A"])
+                        self._assert_idle_tiles_unchanged_in_ram(snap, {(1, 0)})
+
+                    expected3 = bytes(epd_ref.getbuffer(dashboard.render(self._metrics(home=950, solar=1400))))
+                    self.assertEqual(bytes(mock_cfg.ram_24), expected3)
+                    self.assertEqual(bytes(mock_cfg.ram_26), expected3)
 
 
 if __name__ == "__main__":

@@ -91,6 +91,25 @@ class EPD:
         self.send_command(0x20)
         self.ReadBusy()
 
+    def _set_ram_window(
+        self, x_byte_start: int, x_byte_end: int, y_start: int, y_end: int
+    ) -> None:
+        self.send_command(0x44)  # RAM X start/end
+        self.send_data(x_byte_start & 0xFF)
+        self.send_data(x_byte_end & 0xFF)
+        self.send_command(0x45)  # RAM Y start/end
+        self.send_data(y_start & 0xFF)
+        self.send_data((y_start >> 8) & 0x01)
+        self.send_data(y_end & 0xFF)
+        self.send_data((y_end >> 8) & 0x01)
+
+    def _set_ram_cursor(self, x_byte: int, y: int) -> None:
+        self.send_command(0x4E)  # RAM X cursor
+        self.send_data(x_byte & 0xFF)
+        self.send_command(0x4F)  # RAM Y cursor
+        self.send_data(y & 0xFF)
+        self.send_data((y >> 8) & 0x01)
+
     def init(self) -> int:
         if epdconfig.module_init() != 0:
             return -1
@@ -104,22 +123,14 @@ class EPD:
         self.send_command(0x11)  # Data entry mode: X+, Y+
         self.send_data(0x03)
 
-        self.send_command(0x44)  # RAM X start/end (0..21 -> 176px)
-        self.send_data(0x00)
-        self.send_data(0x15)
+        self.send_command(0x3C)  # BorderWaveform for full refresh
+        self.send_data(0x05)
 
-        self.send_command(0x45)  # RAM Y start/end (0..263 -> 264px)
-        self.send_data(0x00)
-        self.send_data(0x00)
-        self.send_data(0x07)
-        self.send_data(0x01)
+        self.send_command(0x18)  # Internal temperature sensor (fixes POR 0x48 default)
+        self.send_data(0x80)
 
-        self.send_command(0x4E)  # RAM X cursor
-        self.send_data(0x00)
-
-        self.send_command(0x4F)  # RAM Y cursor
-        self.send_data(0x00)
-        self.send_data(0x00)
+        self._set_ram_window(0x00, 0x15, 0x0000, 0x0107)
+        self._set_ram_cursor(0x00, 0x0000)
 
         self.ReadBusy()
         return 0
@@ -145,6 +156,12 @@ class EPD:
         self.send_command(0x1A)  # Write temperature register
         self.send_data(0x64)
         self.send_data(0x00)
+
+        self.send_command(0x11)  # Data entry mode: X+, Y+
+        self.send_data(0x03)
+
+        self._set_ram_window(0x00, 0x15, 0x0000, 0x0107)
+        self._set_ram_cursor(0x00, 0x0000)
 
         self.send_command(0x22)  # Load temperature value
         self.send_data(0x91)
@@ -191,36 +208,68 @@ class EPD:
         self.send_data_bulk(image)
         self.TurnOnDisplay_Fast()
 
-    def display_Base(self, image: bytes | bytearray | list[int]) -> None:
-        self.send_command(0x11)
-        self.send_data(0x03)
-        self.send_command(0x44)
-        self.send_data(0x00)
-        self.send_data(0x15)
-        self.send_command(0x45)
-        self.send_data(0x00)
-        self.send_data(0x00)
-        self.send_data(0x07)
-        self.send_data(0x01)
-        self.send_command(0x4E)
-        self.send_data(0x00)
-        self.send_command(0x4F)
-        self.send_data(0x00)
-        self.send_data(0x00)
-
+    def _write_full_planes(self, image: bytes | bytearray | list[int]) -> None:
+        self._set_ram_window(0x00, 0x15, 0x0000, 0x0107)
+        self._set_ram_cursor(0x00, 0x0000)
         self.send_command(0x24)
         self.send_data_bulk(image)
-
-        self.send_command(0x4E)
-        self.send_data(0x00)
-        self.send_command(0x4F)
-        self.send_data(0x00)
-        self.send_data(0x00)
-
+        self._set_ram_cursor(0x00, 0x0000)
         self.send_command(0x26)
         self.send_data_bulk(image)
 
+    def display_Base(self, image: bytes | bytearray | list[int]) -> None:
+        self.send_command(0x11)
+        self.send_data(0x03)
+        self._write_full_planes(image)
         self.TurnOnDisplay()
+
+    def display_Fast_Base(self, image: bytes | bytearray | list[int]) -> None:
+        self.send_command(0x11)
+        self.send_data(0x03)
+        self._write_full_planes(image)
+        self.TurnOnDisplay_Fast()
+
+        # Clear synthetic 0x1A=0x64 override without driving the panel so
+        # subsequent Mode 2 partial updates resume internal temperature sensing.
+        self.send_command(0x12)  # SWRESET
+        self.ReadBusy()
+
+        self.send_command(0x11)
+        self.send_data(0x03)
+        self.send_command(0x3C)
+        self.send_data(0x80)
+        self.send_command(0x18)
+        self.send_data(0x80)
+        self._write_full_planes(image)
+
+    def prepare_partial(self) -> None:
+        """Configure SSD1680 for Mode 2 partial updates without resetting controller state."""
+        self.send_command(0x3C)  # BorderWaveform: VCOM (no border flash)
+        self.send_data(0x80)
+        self.send_command(0x18)  # Internal temperature sensor
+        self.send_data(0x80)
+        self.send_command(0x11)  # Data entry mode: X+, Y+
+        self.send_data(0x03)
+
+    def write_window(
+        self,
+        x_byte_start: int,
+        x_byte_end: int,
+        y_start: int,
+        y_end: int,
+        old_chunk: bytes | bytearray | None = None,
+        new_chunk: bytes | bytearray | None = None,
+    ) -> None:
+        """Set a RAM window and optionally write 0x26 (old) and/or 0x24 (new) chunks."""
+        self._set_ram_window(x_byte_start, x_byte_end, y_start, y_end)
+        if old_chunk is not None:
+            self._set_ram_cursor(x_byte_start, y_start)
+            self.send_command(0x26)
+            self.send_data_bulk(old_chunk)
+        if new_chunk is not None:
+            self._set_ram_cursor(x_byte_start, y_start)
+            self.send_command(0x24)
+            self.send_data_bulk(new_chunk)
 
     def display_Base_color(self, color: int) -> None:
         total = (self.width // 8) * self.height

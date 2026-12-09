@@ -11,7 +11,7 @@ from pathlib import Path
 import signal
 import sys
 import time
-from typing import Sequence
+from typing import Any, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -67,7 +67,8 @@ class DashboardConfig:
     fast_delta_pct: float = 0.20
     fast_delta_soc: float = 1.0
     fast_delta_kwh: float = 0.5
-    full_refresh_every: int = 120
+    fast_clean_every: int = 45
+    full_refresh_every: int = 180
     preview_only: bool = False
     save_output_png: bool = True
     output_png_path: Path = Path("output.png")
@@ -141,7 +142,8 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         fast_delta_pct=float(os.environ.get("FAST_DELTA_PCT", "0.20") or "0.20"),
         fast_delta_soc=float(os.environ.get("FAST_DELTA_SOC", "1.0") or "1.0"),
         fast_delta_kwh=float(os.environ.get("FAST_DELTA_KWH", "0.5") or "0.5"),
-        full_refresh_every=int(os.environ.get("FULL_REFRESH_EVERY", "120") or "120"),
+        fast_clean_every=int(os.environ.get("FAST_CLEAN_EVERY", "45") or "45"),
+        full_refresh_every=int(os.environ.get("FULL_REFRESH_EVERY", "180") or "180"),
         preview_only=preview_only,
         save_output_png=_parse_bool(os.environ.get("SAVE_OUTPUT_PNG"), True),
         output_png_path=out_png,
@@ -464,6 +466,76 @@ def apply_window_bytes(
         ]
 
 
+def changed_glyph_runs(
+    old_px: Any,
+    new_px: Any,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+) -> list[tuple[int, int]]:
+    """Scan columns x0..x1 in y0..y1 and return ink-union runs that contain pixel diffs."""
+    runs: list[tuple[int, int]] = []
+    run_x0: int | None = None
+    run_dirty = False
+
+    for cx in range(x0, x1 + 1):
+        has_ink = False
+        has_diff = False
+        for cy in range(y0, y1 + 1):
+            old_ink = old_px[cx, cy] == 0
+            new_ink = new_px[cx, cy] == 0
+            if old_ink or new_ink:
+                has_ink = True
+            if old_ink != new_ink:
+                has_diff = True
+            if has_ink and has_diff:
+                break
+        if has_ink:
+            if run_x0 is None:
+                run_x0 = cx
+                run_dirty = has_diff
+            elif has_diff:
+                run_dirty = True
+        elif run_x0 is not None:
+            if run_dirty:
+                runs.append((run_x0, cx - 1))
+            run_x0 = None
+            run_dirty = False
+
+    if run_x0 is not None and run_dirty:
+        runs.append((run_x0, x1))
+    return runs
+
+
+def build_preclear_canvas(
+    old_canvas: Image.Image,
+    new_canvas: Image.Image,
+    dirty_tiles: Sequence[TileSpec],
+) -> Image.Image:
+    """Return a Pass-1 canvas clearing only changed glyph runs inside dirty tile bands."""
+    clear_canvas = old_canvas.copy()
+    old_px = old_canvas.load()
+    new_px = new_canvas.load()
+    draw = ImageDraw.Draw(clear_canvas)
+
+    for tile in dirty_tiles:
+        x = tile.col * CELL_W
+        y = tile.row * CELL_H
+        x0 = x + 1
+        x1 = x + CELL_W - 2
+        bands = (
+            (y + 20, y + 33),  # Subtitle
+            (y + 34, y + 67),  # Value
+            (y + 68, y + 86),  # Unit
+        )
+        for band_y0, band_y1 in bands:
+            for run_x0, run_x1 in changed_glyph_runs(old_px, new_px, x0, x1, band_y0, band_y1):
+                draw.rectangle((run_x0, band_y0, run_x1, band_y1), fill=1)
+
+    return clear_canvas
+
+
 def evaluate_dirty_tiles(
     displayed: Sequence[TileSpec] | None,
     candidate: Sequence[TileSpec],
@@ -560,14 +632,17 @@ class EpaperDisplay:
         if self.cfg.save_output_png:
             _save_png_atomic(self.canvas, self.cfg.output_png_path)
 
-    def show_full(self, tiles: Sequence[TileSpec]) -> None:
-        """Redraw all 8 tiles and push a full anti-ghosting base refresh."""
+    def _render_fresh(self, tiles: Sequence[TileSpec]) -> bytearray:
         fresh = Image.new("1", (WIDTH, HEIGHT), 1)
         draw = ImageDraw.Draw(fresh)
         for tile in tiles:
             draw_tile(draw, tile)
         self.canvas = fresh
-        new_buf = self._getbuffer(self.canvas)
+        return self._getbuffer(self.canvas)
+
+    def show_full(self, tiles: Sequence[TileSpec]) -> str:
+        """Redraw all 8 tiles and push a full anti-ghosting base refresh."""
+        new_buf = self._render_fresh(tiles)
 
         if self._epd is not None:
             self._sleeping = False
@@ -577,75 +652,88 @@ class EpaperDisplay:
         self.prev_buf = bytearray(new_buf)
         self.partial_count = 0
         self._maybe_save_png()
+        return "full"
 
-    def show_partial(self, dirty_tiles: Sequence[TileSpec], all_tiles: Sequence[TileSpec]) -> None:
-        """Update only dirty tiles via a single SSD1680 partial display cycle."""
+    def show_fast(self, tiles: Sequence[TileSpec]) -> str:
+        """Redraw all 8 tiles and push a fast LUT base refresh."""
+        new_buf = self._render_fresh(tiles)
+
+        if self._epd is not None:
+            self._sleeping = False
+            self._epd.init_Fast()
+            self._epd.display_Fast_Base(new_buf)
+
+        self.prev_buf = bytearray(new_buf)
+        self.partial_count += 1
+        self._maybe_save_png()
+        return "fast"
+
+    def show_partial(self, dirty_tiles: Sequence[TileSpec], all_tiles: Sequence[TileSpec]) -> str:
+        """Update only dirty tiles via non-intrusive glyph pre-clear and dual-RAM sync."""
         if not dirty_tiles:
-            return
+            return "none"
         if self.prev_buf is None or (
             self.cfg.full_refresh_every > 0
             and self.partial_count >= self.cfg.full_refresh_every
         ):
-            self.show_full(all_tiles)
-            return
+            return self.show_full(all_tiles)
+        if (
+            self.cfg.fast_clean_every > 0
+            and self.partial_count > 0
+            and (self.partial_count % self.cfg.fast_clean_every) == 0
+        ):
+            return self.show_fast(all_tiles)
 
-        draw = ImageDraw.Draw(self.canvas)
+        next_canvas = self.canvas.copy()
+        draw = ImageDraw.Draw(next_canvas)
         for tile in dirty_tiles:
             draw_tile(draw, tile)
 
-        new_buf = self._getbuffer(self.canvas)
+        clear_canvas = build_preclear_canvas(self.canvas, next_canvas, dirty_tiles)
+        clear_buf = self._getbuffer(clear_canvas)
+        new_buf = self._getbuffer(next_canvas)
+
+        tile_windows = []
+        for tile in dirty_tiles:
+            xb0, xb1, ys, ye = tile_controller_window(tile.col, tile.row)
+            old_chunk = extract_window_bytes(self.prev_buf, xb0, xb1, ys, ye)
+            clear_chunk = extract_window_bytes(clear_buf, xb0, xb1, ys, ye)
+            new_chunk = extract_window_bytes(new_buf, xb0, xb1, ys, ye)
+            tile_windows.append((xb0, xb1, ys, ye, old_chunk, clear_chunk, new_chunk))
+
+        needs_preclear = any(clear_chunk != old_chunk for *_, old_chunk, clear_chunk, _ in tile_windows)
 
         if self._epd is not None:
             self._sleeping = False
             epd = self._epd
-            epd.reset()
-            epd.ReadBusy()
-            epd.send_command(0x3C)
-            epd.send_data(0x80)
-            epd.send_command(0x11)
-            epd.send_data(0x03)
+            if needs_preclear:
+                # Pass 1: Localized white pre-clear of changed glyphs only
+                epd.prepare_partial()
+                for xb0, xb1, ys, ye, old_chunk, clear_chunk, _ in tile_windows:
+                    if clear_chunk != old_chunk:
+                        epd.write_window(xb0, xb1, ys, ye, old_chunk=old_chunk, new_chunk=clear_chunk)
+                epd.TurnOnDisplay_Partial()
+                # Post-Pass-1 Dual-RAM Sync
+                for xb0, xb1, ys, ye, old_chunk, clear_chunk, _ in tile_windows:
+                    if clear_chunk != old_chunk:
+                        epd.write_window(xb0, xb1, ys, ye, old_chunk=clear_chunk, new_chunk=clear_chunk)
 
-            for tile in dirty_tiles:
-                xb0, xb1, ys, ye = tile_controller_window(tile.col, tile.row)
-                old_chunk = extract_window_bytes(self.prev_buf, xb0, xb1, ys, ye)
-                new_chunk = extract_window_bytes(new_buf, xb0, xb1, ys, ye)
-
-                epd.send_command(0x44)
-                epd.send_data(xb0)
-                epd.send_data(xb1)
-
-                epd.send_command(0x45)
-                epd.send_data(ys & 0xFF)
-                epd.send_data((ys >> 8) & 0x01)
-                epd.send_data(ye & 0xFF)
-                epd.send_data((ye >> 8) & 0x01)
-
-                epd.send_command(0x4E)
-                epd.send_data(xb0)
-                epd.send_command(0x4F)
-                epd.send_data(ys & 0xFF)
-                epd.send_data((ys >> 8) & 0x01)
-                epd.send_command(0x26)
-                epd.send_data_bulk(old_chunk)
-
-                epd.send_command(0x4E)
-                epd.send_data(xb0)
-                epd.send_command(0x4F)
-                epd.send_data(ys & 0xFF)
-                epd.send_data((ys >> 8) & 0x01)
-                epd.send_command(0x24)
-                epd.send_data_bulk(new_chunk)
-
-                apply_window_bytes(self.prev_buf, new_buf, xb0, xb1, ys, ye)
-
+            # Pass 2: Write crisp new glyphs onto clean white
+            epd.prepare_partial()
+            for xb0, xb1, ys, ye, _, clear_chunk, new_chunk in tile_windows:
+                epd.write_window(xb0, xb1, ys, ye, old_chunk=clear_chunk, new_chunk=new_chunk)
             epd.TurnOnDisplay_Partial()
-        else:
-            for tile in dirty_tiles:
-                xb0, xb1, ys, ye = tile_controller_window(tile.col, tile.row)
-                apply_window_bytes(self.prev_buf, new_buf, xb0, xb1, ys, ye)
+            # Post-Pass-2 Dual-RAM Sync (mandatory hardware invariant: 0x26 == 0x24 == new_buf)
+            for xb0, xb1, ys, ye, _, _, new_chunk in tile_windows:
+                epd.write_window(xb0, xb1, ys, ye, old_chunk=new_chunk, new_chunk=new_chunk)
+
+        self.canvas = next_canvas
+        for xb0, xb1, ys, ye, *_ in tile_windows:
+            apply_window_bytes(self.prev_buf, new_buf, xb0, xb1, ys, ye)
 
         self.partial_count += 1
         self._maybe_save_png()
+        return "partial-clean" if needs_preclear else "partial"
 
     def show_error(self, message: str) -> None:
         """Render a full-screen offline message."""
@@ -761,12 +849,12 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
                     if do_draw:
                         t_draw0 = time.monotonic()
                         if is_full:
-                            display.show_full(candidate)
-                            mode = "full"
+                            mode = display.show_full(candidate)
+                        else:
+                            mode = display.show_partial(dirty, candidate)
+                        if mode in ("full", "fast"):
                             changed_summary = "all 8 tiles"
                         else:
-                            display.show_partial(dirty, candidate)
-                            mode = "partial"
                             changed_summary = ", ".join(
                                 f"{t.title}({t.row},{t.col})={t.value_pair[0]}{t.value_pair[1]}"
                                 for t in dirty
