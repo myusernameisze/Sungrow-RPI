@@ -35,12 +35,42 @@ The `264×176` display is divided into a `2×4` grid of `66×88` tiles:
 
 ## Optional On-Demand Telemetry (`PNE Values`)
 
-`Sungrow-RPI` can optionally expose inverter telemetry on demand to **PersonalNotificationEngine (`PNE Values`)** without interfering with the 2-second e-Paper loop:
+`Sungrow-RPI` can optionally expose live inverter telemetry on demand to **[PersonalNotificationEngine (`PNE`)](https://github.com/myusernameisze/PersonalNotificationEngine)** (`Values` tab and AI agent CLI) without interfering with the 2-second e-Paper loop:
 
-- **Zero polling**: `sungrow_pne.py` uses `pne_values.py` (100% Python 3 standard library) to open an authenticated Firebase RTDB **Server-Sent Events (SSE)** request listener instead of polling the cloud.
-- **Local-RAM delta sync**: The first request pushes a full `PUT` snapshot; subsequent requests push only changed metrics via `PATCH`, keeping Firebase bandwidth minimal.
-- **Thread-safe shared Modbus snapshot**: `SharedModbusPoller` serializes all `SungrowPoller` access with a mutex so the WiNet-S dongle never receives concurrent TCP connections. On-demand requests reuse the latest cached `SolarMetrics` snapshot if fresh (`<= max(POLL_INTERVAL * 2.5, 5.0)s`), or poll Modbus under lock if stale. When the inverter is unreachable, it returns `Inverter Status = Offline` rather than stale numeric readings.
-- **Resilient background supervision**: `PneProviderRunner` runs in a daemon thread with capped exponential backoff (`2s`–`60s`) and redacts `PNE_API_KEY` from logs. Enable it in `.env` with `PNE_VALUES_ENABLED=true`, `PNE_API_URL`, and `PNE_API_KEY` (and optionally filter exposed metrics via `PNE_METRICS`).
+- **Zero polling**: `sungrow_pne.py` uses `pne_values.py` (100% Python 3 standard library, zero extra `pip` packages) to hold an idle authenticated Firebase Realtime Database **Server-Sent Events (SSE)** request listener—sending zero background telemetry until a client explicitly requests a reading.
+- **Local-RAM delta sync**: The first request pushes a full `PUT` snapshot; subsequent requests diff against local RAM and push only changed metrics via `PATCH`, keeping Firebase bandwidth minimal.
+- **Thread-safe shared Modbus snapshot**: `SharedModbusPoller` serializes all `SungrowPoller` access with a mutex so the WiNet-S dongle never receives concurrent TCP connections on port `502`. On-demand requests reuse the latest cached `SolarMetrics` snapshot if fresh (`<= max(POLL_INTERVAL * 2.5, 5.0)s`), or poll Modbus under lock if stale. When the inverter is unreachable, it returns `Inverter Status = Offline` rather than stale numeric readings.
+- **Resilient background supervision**: `PneProviderRunner` runs in a daemon thread with capped exponential backoff (`2s`–`60s`) and automatically redacts `PNE_API_KEY` from logs. If `PNE_VALUES_ENABLED=false` or credentials are omitted, the e-Paper dashboard runs completely standalone.
+
+### Configuring PNE Values
+
+1. **Create a dedicated Host API Key in PNE**:
+   Deploy or open your **[PersonalNotificationEngine](https://github.com/myusernameisze/PersonalNotificationEngine)** PWA, open the **API Keys** tab, and generate a new key (`pne_...`) dedicated to this Raspberry Pi (`1 API Key = 1 Host`).
+2. **Enable PNE in `.env` on the Raspberry Pi** (keep permissions restricted with `chmod 600 ~/sungrow-rpi/.env`):
+   ```ini
+   PNE_VALUES_ENABLED=true
+   PNE_API_URL=https://your-pne-project.web.app
+   PNE_API_KEY=pne_replace_with_your_host_api_key
+   PNE_HOST_NAME="Sungrow Inverter RPI"
+   PNE_RESPONSE_TIME=relaxed
+   # Optional: comma-separated metric slugs or display names (empty = all 28 metrics)
+   PNE_METRICS=
+   ```
+   - `PNE_RESPONSE_TIME` controls the minimum cooldown between on-demand pushes: `fast` (`1 s`), `relaxed` (`3 s`, default), or `slow` (`5 s`).
+   - `PNE_METRICS` (optional) filters exposed metrics by slug or display name—for example `PNE_METRICS=inverter_status,pv_power,home_load,battery_soc,grid_import_power,grid_export_power`. Available slugs: `inverter_status`, `pv_power`, `home_load`, `battery_soc`, `battery_state`, `battery_charging_power`, `battery_discharging_power`, `grid_state`, `grid_import_power`, `grid_export_power`, `daily_pv_yield`, `daily_home_consumption`, `daily_grid_import`, `daily_grid_export`, `daily_battery_charge`, `daily_battery_discharge`, `total_pv_yield`, `grid_voltage`, `grid_frequency`, `mppt1_voltage`, `mppt1_current`, `mppt2_voltage`, `mppt2_current`, `battery_voltage`, `battery_current`, `battery_soh`, `battery_temperature`, `inverter_temperature`.
+3. **Restart the service and verify registration**:
+   ```bash
+   sudo systemctl restart sungrow-epaper.service
+   journalctl -u sungrow-epaper.service -n 20
+   ```
+   Look for `PNE Values registered host='Sungrow Inverter RPI' ... metrics=28`.
+4. **Read live values on demand**:
+   - **Web / Android PWA**: Open the **Values** tab in PersonalNotificationEngine and tap **Subscribe** on the host card.
+   - **CLI / AI Agent** (from [PersonalNotificationEngine `skill-values`](https://github.com/myusernameisze/PersonalNotificationEngine)):
+     ```bash
+     python3 pne_values_cli.py hosts
+     python3 pne_values_cli.py get "Sungrow Inverter RPI"
+     ```
 
 ## Hardware & Prerequisites
 
