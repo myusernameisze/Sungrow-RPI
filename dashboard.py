@@ -10,12 +10,15 @@ import os
 from pathlib import Path
 import signal
 import sys
+import threading
 import time
 from typing import Any, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
+from pne_values import RESPONSE_TIME_INTERVALS
 from sungrow_modbus import SolarMetrics, SungrowPoller
+from sungrow_pne import PneProviderRunner, SharedModbusPoller, parse_pne_metrics_filter
 
 WIDTH = 264
 HEIGHT = 176
@@ -74,6 +77,12 @@ class DashboardConfig:
     output_png_path: Path = Path("output.png")
     state_path: Path = Path(".state/daily_energy.json")
     error_timeout_seconds: float = 30.0
+    pne_values_enabled: bool = False
+    pne_api_url: str = ""
+    pne_api_key: str = ""
+    pne_host_name: str = "Sungrow Inverter RPI"
+    pne_response_time: str = "relaxed"
+    pne_metrics: str = ""
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -130,6 +139,25 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
     if not state_path.is_absolute():
         state_path = base_dir / state_path
 
+    pne_values_enabled = _parse_bool(os.environ.get("PNE_VALUES_ENABLED"), False)
+    pne_api_url = os.environ.get("PNE_API_URL", "").strip()
+    pne_api_key = os.environ.get("PNE_API_KEY", "").strip()
+    pne_host_name = os.environ.get("PNE_HOST_NAME", "Sungrow Inverter RPI").strip() or "Sungrow Inverter RPI"
+    pne_response_time = os.environ.get("PNE_RESPONSE_TIME", "relaxed").strip().lower() or "relaxed"
+    if pne_response_time not in RESPONSE_TIME_INTERVALS:
+        logger.warning(
+            "Invalid PNE_RESPONSE_TIME %r; falling back to 'relaxed'",
+            pne_response_time,
+        )
+        pne_response_time = "relaxed"
+    pne_metrics = os.environ.get("PNE_METRICS", "").strip()
+
+    if pne_values_enabled and (not pne_api_url or not pne_api_key):
+        logger.warning(
+            "PNE_VALUES_ENABLED is true but PNE_API_URL or PNE_API_KEY is missing; disabling PNE Values"
+        )
+        pne_values_enabled = False
+
     return DashboardConfig(
         host=host,
         port=port,
@@ -148,6 +176,12 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         save_output_png=_parse_bool(os.environ.get("SAVE_OUTPUT_PNG"), True),
         output_png_path=out_png,
         state_path=state_path,
+        pne_values_enabled=pne_values_enabled,
+        pne_api_url=pne_api_url,
+        pne_api_key=pne_api_key,
+        pne_host_name=pne_host_name,
+        pne_response_time=pne_response_time,
+        pne_metrics=pne_metrics,
     )
 
 
@@ -771,12 +805,18 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
         timezone=cfg.timezone,
         state_path=cfg.state_path,
     )
+    allowed_metrics = parse_pne_metrics_filter(cfg.pne_metrics) if cfg.pne_values_enabled else None
+    shared_poller = SharedModbusPoller(
+        poller,
+        poll_interval=cfg.poll_interval,
+        allowed_metrics=allowed_metrics,
+    )
     display = EpaperDisplay(cfg)
-    stop_requested = False
+    stop_event = threading.Event()
+    pne_runner: PneProviderRunner | None = None
 
     def _handle_sig(_signum: int, _frame: object) -> None:
-        nonlocal stop_requested
-        stop_requested = True
+        stop_event.set()
 
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
@@ -787,10 +827,22 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
     error_shown = False
 
     try:
-        while not stop_requested:
+        if cfg.pne_values_enabled and not once:
+            pne_runner = PneProviderRunner(
+                host_name=cfg.pne_host_name,
+                response_time=cfg.pne_response_time,
+                api_url=cfg.pne_api_url,
+                api_key=cfg.pne_api_key,
+                read_callback=shared_poller.read_pne_values,
+                allowed_metrics=allowed_metrics,
+                stop_event=stop_event,
+            )
+            pne_runner.start()
+
+        while not stop_event.is_set():
             poll_started = time.monotonic()
             try:
-                metrics = poller.poll(now_monotonic=poll_started)
+                metrics = shared_poller.poll(now_monotonic=poll_started)
             except (OSError, ConnectionError, ValueError) as exc:
                 logger.warning("Modbus poll failed: %s", exc)
                 if first_error_at is None:
@@ -844,14 +896,16 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
                 if once:
                     return 0
 
-            if stop_requested:
+            if stop_event.is_set():
                 break
             sleep_for = cfg.poll_interval - (time.monotonic() - poll_started)
             if sleep_for > 0:
-                time.sleep(sleep_for)
+                stop_event.wait(sleep_for)
         return 0
     finally:
-        poller.close()
+        if pne_runner is not None:
+            pne_runner.stop()
+        shared_poller.close()
         display.close()
 
 

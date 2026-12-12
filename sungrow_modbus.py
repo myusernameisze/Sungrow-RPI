@@ -28,7 +28,7 @@ class ModbusError(Exception):
 
 @dataclass(frozen=True)
 class SolarMetrics:
-    """Normalized solar telemetry snapshot for the 8-tile dashboard."""
+    """Normalized solar telemetry snapshot for the 8-tile dashboard and optional telemetry."""
 
     timestamp: float
     home_power: int | None
@@ -40,6 +40,21 @@ class SolarMetrics:
     solar_energy_today: float | None
     grid_import_today: float | None
     grid_export_today: float | None
+    grid_export_power: int | None = None
+    mppt1_voltage: float | None = None
+    mppt1_current: float | None = None
+    mppt2_voltage: float | None = None
+    mppt2_current: float | None = None
+    grid_voltage: float | None = None
+    grid_frequency: float | None = None
+    inverter_temp: float | None = None
+    battery_voltage: float | None = None
+    battery_current: float | None = None
+    battery_soh: float | None = None
+    battery_temp: float | None = None
+    battery_charge_today: float | None = None
+    battery_discharge_today: float | None = None
+    total_pv_energy: float | None = None
 
 
 def _recv_exact(sock: socket.socket, n: int, buf: bytearray) -> bytes | None:
@@ -512,6 +527,14 @@ class SungrowPoller:
             "daily_battery_charge": None,
             "daily_exported_energy": None,
             "total_exported_energy": None,
+            "inverter_temp": None,
+            "grid_voltage": None,
+            "grid_frequency": None,
+            "total_pv_energy": None,
+            "battery_voltage": None,
+            "battery_current": None,
+            "battery_soh": None,
+            "battery_temp": None,
         }
 
     def close(self) -> None:
@@ -567,7 +590,13 @@ class SungrowPoller:
         b_mppt = self._try_read_block(5010, 4)
         b_dc = self._try_read_block(5016, 2)
         b_batt_p = self._try_read_block(5213, 2)
-        b_load = self._try_read_block(13007, 2)
+        b_load_ext = self._try_read_block(13007, 4)
+        if b_load_ext is not None:
+            b_load: bytes | None = b_load_ext[0:4]
+            b_grid_p: bytes | None = b_load_ext[4:8]
+        else:
+            b_load = self._try_read_block(13007, 2)
+            b_grid_p = None
         b_soc = self._try_read_block(13022, 1)
         if all(b is None for b in (b_mppt, b_dc, b_batt_p, b_load, b_soc)):
             self.unit_id = None
@@ -581,6 +610,9 @@ class SungrowPoller:
         total_dc_power = decode_register(b_dc, "uint32", 1.0, swap=True) if b_dc else None
         battery_power = decode_register(b_batt_p, "int32", 1.0, swap=True) if b_batt_p else None
         load_power = decode_register(b_load, "int32", 1.0, swap=True) if b_load else None
+        grid_export_power_raw = (
+            decode_register(b_grid_p, "int32", 1.0, swap=True) if b_grid_p else None
+        )
         battery_soc = decode_register(b_soc, "uint16", 0.1) if b_soc else None
 
         if (
@@ -592,6 +624,12 @@ class SungrowPoller:
             b_imp = self._try_read_block(13035, 3)
             b_chg = self._try_read_block(13039, 1)
             b_exp = self._try_read_block(13044, 3)
+            b_inv_t = self._try_read_block(5007, 1)
+            b_grid_v = self._try_read_block(5018, 1)
+            b_grid_f = self._try_read_block(5035, 1)
+            b_tot_pv = self._try_read_block(13002, 2)
+            b_batt_vi = self._try_read_block(13019, 2)
+            b_batt_st = self._try_read_block(13023, 2)
 
             self._energy_cache["daily_pv_generation"] = (
                 decode_register(b_pv, "uint16", 0.1) if b_pv else None
@@ -613,6 +651,30 @@ class SungrowPoller:
             )
             self._energy_cache["total_exported_energy"] = (
                 decode_register(b_exp[2:6], "uint32", 0.1, swap=True) if b_exp else None
+            )
+            self._energy_cache["inverter_temp"] = (
+                decode_register(b_inv_t, "int16", 0.1) if b_inv_t else None
+            )
+            self._energy_cache["grid_voltage"] = (
+                decode_register(b_grid_v, "uint16", 0.1) if b_grid_v else None
+            )
+            self._energy_cache["grid_frequency"] = (
+                decode_register(b_grid_f, "uint16", 0.1) if b_grid_f else None
+            )
+            self._energy_cache["total_pv_energy"] = (
+                decode_register(b_tot_pv, "uint32", 0.1, swap=True) if b_tot_pv else None
+            )
+            self._energy_cache["battery_voltage"] = (
+                decode_register(b_batt_vi[0:2], "uint16", 0.1) if b_batt_vi else None
+            )
+            self._energy_cache["battery_current"] = (
+                decode_register(b_batt_vi[2:4], "uint16", 0.1) if b_batt_vi else None
+            )
+            self._energy_cache["battery_soh"] = (
+                decode_register(b_batt_st[0:2], "uint16", 0.1) if b_batt_st else None
+            )
+            self._energy_cache["battery_temp"] = (
+                decode_register(b_batt_st[2:4], "int16", 0.1) if b_batt_st else None
             )
             self._last_energy_poll = mono
 
@@ -666,4 +728,55 @@ class SungrowPoller:
             solar_energy_today=float(pv_today) if pv_today is not None else None,
             grid_import_today=grid_import_today,
             grid_export_today=grid_export_today,
+            grid_export_power=(
+                int(round(grid_export_power_raw))
+                if grid_export_power_raw is not None
+                else None
+            ),
+            mppt1_voltage=float(mppt1_v) if mppt1_v is not None else None,
+            mppt1_current=float(mppt1_i) if mppt1_i is not None else None,
+            mppt2_voltage=float(mppt2_v) if mppt2_v is not None else None,
+            mppt2_current=float(mppt2_i) if mppt2_i is not None else None,
+            grid_voltage=(
+                float(self._energy_cache["grid_voltage"])
+                if self._energy_cache["grid_voltage"] is not None
+                else None
+            ),
+            grid_frequency=(
+                float(self._energy_cache["grid_frequency"])
+                if self._energy_cache["grid_frequency"] is not None
+                else None
+            ),
+            inverter_temp=(
+                float(self._energy_cache["inverter_temp"])
+                if self._energy_cache["inverter_temp"] is not None
+                else None
+            ),
+            battery_voltage=(
+                float(self._energy_cache["battery_voltage"])
+                if self._energy_cache["battery_voltage"] is not None
+                else None
+            ),
+            battery_current=(
+                float(self._energy_cache["battery_current"])
+                if self._energy_cache["battery_current"] is not None
+                else None
+            ),
+            battery_soh=(
+                float(self._energy_cache["battery_soh"])
+                if self._energy_cache["battery_soh"] is not None
+                else None
+            ),
+            battery_temp=(
+                float(self._energy_cache["battery_temp"])
+                if self._energy_cache["battery_temp"] is not None
+                else None
+            ),
+            battery_charge_today=float(batt_chg_today) if batt_chg_today is not None else None,
+            battery_discharge_today=float(batt_dis_today) if batt_dis_today is not None else None,
+            total_pv_energy=(
+                float(self._energy_cache["total_pv_energy"])
+                if self._energy_cache["total_pv_energy"] is not None
+                else None
+            ),
         )

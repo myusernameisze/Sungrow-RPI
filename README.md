@@ -33,6 +33,15 @@ The `264×176` display is divided into a `2×4` grid of `66×88` tiles:
 - **Derived daily consumption (`CONS.`)**: Computed as `max(0.0, PV_today - Export_today + Import_today - Batt_Charge_today + Batt_Discharge_today)`.
 - **Offline notice**: If all fast `FC04` reads fail continuously for 30 seconds, the display switches to a `MODBUS OFFLINE` notice and automatically restores the dashboard on recovery.
 
+## Optional On-Demand Telemetry (`PNE Values`)
+
+`Sungrow-RPI` can optionally expose inverter telemetry on demand to **PersonalNotificationEngine (`PNE Values`)** without interfering with the 2-second e-Paper loop:
+
+- **Zero polling**: `sungrow_pne.py` uses `pne_values.py` (100% Python 3 standard library) to open an authenticated Firebase RTDB **Server-Sent Events (SSE)** request listener instead of polling the cloud.
+- **Local-RAM delta sync**: The first request pushes a full `PUT` snapshot; subsequent requests push only changed metrics via `PATCH`, keeping Firebase bandwidth minimal.
+- **Thread-safe shared Modbus snapshot**: `SharedModbusPoller` serializes all `SungrowPoller` access with a mutex so the WiNet-S dongle never receives concurrent TCP connections. On-demand requests reuse the latest cached `SolarMetrics` snapshot if fresh (`<= max(POLL_INTERVAL * 2.5, 5.0)s`), or poll Modbus under lock if stale. When the inverter is unreachable, it returns `Inverter Status = Offline` rather than stale numeric readings.
+- **Resilient background supervision**: `PneProviderRunner` runs in a daemon thread with capped exponential backoff (`2s`–`60s`) and redacts `PNE_API_KEY` from logs. Enable it in `.env` with `PNE_VALUES_ENABLED=true`, `PNE_API_URL`, and `PNE_API_KEY` (and optionally filter exposed metrics via `PNE_METRICS`).
+
 ## Hardware & Prerequisites
 
 1. **Raspberry Pi** (Pi Zero 2 W, Pi 3, Pi 4, or Pi 5) running Raspberry Pi OS (32-bit or 64-bit, Python 3.10+) with DejaVu fonts installed (`fonts-dejavu-core`) and **SPI enabled**:
@@ -128,6 +137,12 @@ CLI flags: `--once` (poll once and exit), `--preview` (skip SPI/GPIO and write P
 | `OUTPUT_PNG_PATH` | `output.png` | Output PNG path (relative to repo root or absolute) |
 | `STATE_PATH` | `.state/daily_energy.json` | Persistent JSON file for daily grid import/export baselines |
 | `LOG_LEVEL` | `INFO` | Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `PNE_VALUES_ENABLED` | `false` | Enable optional PersonalNotificationEngine (`PNE Values`) on-demand telemetry |
+| `PNE_API_URL` | *(empty)* | Base URL of your PNE web app (e.g. `https://your-pne-project.web.app`) |
+| `PNE_API_KEY` | *(empty)* | Host API key (`pne_...`) for authenticating with PNE Values |
+| `PNE_HOST_NAME` | `Sungrow Inverter RPI` | Display name registered in PNE `hostsIndex` |
+| `PNE_RESPONSE_TIME` | `relaxed` | Cooldown tier (`fast` = 1 s, `relaxed` = 3 s, `slow` = 5 s) |
+| `PNE_METRICS` | *(empty / all)* | Optional comma-separated list of metric slugs or display names to expose |
 
 ## Modbus Register Map
 
@@ -138,9 +153,15 @@ CLI flags: `--once` (poll once and exit), `--preview` (skip SPI/GPIO and write P
 | `5010`–`5013` | 4 | `uint16` ×4 | `0.1 V`, `0.1 A` | `2 s` | MPPT1 voltage/current, MPPT2 voltage/current (`V1×I1 + V2×I2`) |
 | `5016`–`5017` | 2 | `uint32` (swap) | `1 W` | `2 s` | Total DC PV power (fallback if MPPT V/I unavailable) |
 | `5213`–`5214` | 2 | `int32` (swap) | `1 W` | `2 s` | Battery power (`< 0` charging `CAR`, `> 0` discharging `SCA`) |
-| `13007`–`13008` | 2 | `int32` (swap) | `1 W` | `2 s` | Household load power (`CASA`) |
+| `13007`–`13010` | 4 (or 2) | `int32` (swap) ×2 | `1 W` | `2 s` | Household load power (`CASA`, `13007`–`13008`) and net grid export/import power (`13009`–`13010`, falls back to 2-reg read if unavailable) |
 | `13022` | 1 | `uint16` | `0.1 %` | `2 s` | Battery state of charge (`SOC`) |
+| `5007` | 1 | `int16` | `0.1 °C` | `10 s` | Internal inverter temperature |
+| `5018` | 1 | `uint16` | `0.1 V` | `10 s` | Grid AC voltage (phase A / single-phase) |
+| `5035` | 1 | `uint16` | `0.1 Hz` | `10 s` | Grid AC frequency |
 | `13001` | 1 | `uint16` | `0.1 kWh` | `10 s` | Daily PV generation (`SOLAR` today) |
+| `13002`–`13003` | 2 | `uint32` (swap) | `0.1 kWh` | `10 s` | Cumulative total PV generation |
+| `13019`–`13020` | 2 | `uint16` ×2 | `0.1 V`, `0.1 A` | `10 s` | Battery voltage and current |
+| `13023`–`13024` | 2 | `uint16`, `int16` | `0.1 %`, `0.1 °C` | `10 s` | Battery state of health (`SoH`) and temperature |
 | `13025` | 1 | `uint16` | `0.1 kWh` | `10 s` | Daily battery discharge (used to derive `CONS.`) |
 | `13035` | 1 | `uint16` | `0.1 kWh` | `10 s` | Daily grid import (`SHx.0RT` native) |
 | `13036`–`13037` | 2 | `uint32` (swap) | `0.1 kWh` | `10 s` | Total grid import (midnight baseline fallback for `SHx.0RS`) |
