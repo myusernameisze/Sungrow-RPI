@@ -1,6 +1,6 @@
 # Sungrow-RPI
 
-Direct local Modbus TCP solar dashboard for **Sungrow SH** hybrid inverters (`SHx.0RS` / `SHx.0RT`) on a **Raspberry Pi** with a **Waveshare 2.7" e-Paper HAT V2** (`264×176` monochrome, SSD1680 controller). No Home Assistant, no cloud account, and no external Modbus libraries—only Python's standard library for read-only `FC04` telemetry and `Pillow` + `spidev`/`gpiozero` for the display.
+Direct local Modbus TCP solar dashboard for **Sungrow SH** hybrid inverters (`SHx.0RS` / `SHx.0RT`) on a **Raspberry Pi** with a **Waveshare 2.7" e-Paper HAT V2** (`264×176` monochrome, SSD1680 controller). No Home Assistant, no cloud account, and no external Modbus libraries—only Python's standard library for read-only `FC04` telemetry and `Pillow` + `spidev`/`gpiozero` for the display, featuring 4 physical HAT side-button screens (`Dashboard`, `Solar MPPT 1+2`, `4 SBS050 Battery Banks`, `Grid V/Hz/PF`), high-load full-screen (`>= 75%`) & inverted siren (`>= 90%`) alerts, and optional zero-polling on-demand telemetry for [PersonalNotificationEngine](https://github.com/myusernameisze/PersonalNotificationEngine).
 
 ![Waveshare 2.7-inch e-Paper HAT V2 running Sungrow-RPI](docs/images/hero-epaper-hat.png)
 
@@ -20,6 +20,8 @@ Full-screen black/white flashes on every update wear an e-paper panel and are di
 
 ## Display Layout & Operating States
 
+### Main 8-Tile Dashboard
+
 ![Operating states](docs/images/display-states.png)
 
 The `264×176` display is divided into a `2×4` grid of `66×88` tiles:
@@ -31,14 +33,29 @@ The `264×176` display is divided into a `2×4` grid of `66×88` tiles:
 
 - **Automatic `SHx.0RT` & `SHx.0RS` daily grid totals**: On `SHx.0RT` inverters, daily import (`13035`) and export (`13044`) registers report directly. On `SHx.0RS` firmwares where those daily registers stay `0.0`, `Sungrow-RPI` tracks a local midnight baseline against cumulative registers `13036–13037` and `13045–13046`, persisted in `.state/daily_energy.json` (`0600` permissions) using `TIME_ZONE`, and reports `max(daily_reg, total - midnight_base)`.
 - **Derived daily consumption (`CONS.`)**: Computed as `max(0.0, PV_today - Export_today + Import_today - Batt_Charge_today + Batt_Discharge_today)`.
-- **High-load full-screen (`>= 75%`) & inverted siren (`>= 90%`)**: When household load (`CASA`) reaches `FULLSCREEN_LOAD_PCT` (`75%` of `MAX_HOME_POWER_W`, `4.95 kW` by default on `6.6 kW`), the display switches to a giant full-screen power readout (value and unit only) using glyph-level partial updates. At `>= SIREN_LOAD_PCT` (`90%`, `5.94 kW` by default), it enters an inverted black/white siren mode that flips polarity on every poll tick, automatically stepping back to normal full-screen below `90%` and restoring the 8-tile dashboard via a full anti-ghosting refresh below `75%`.
-- **4 physical side-button screens (`KEY1`–`KEY4`) with 60 s auto-return & alert override**:
-  - **`KEY1` (Page 1 — Dashboard)**: The default `2×4` overview grid above.
-  - **`KEY2` (Page 2 — Solar Detail)**: Total PV `SOLAR` (`W`), `MPPT 1` (`V` / `A`), and `MPPT 2` (`V` / `A`), updated with glyph-level partial refreshes.
-  - **`KEY3` (Page 3 — 4 Battery Banks)**: Individual `SBS050` module slots `BAT 1`–`BAT 4` showing module `SoC` (`%`) and live charge/discharge power (`IN <W>` when charging, `OUT <W>` when discharging, `0 W` when idle, `--` if unavailable). All modules are warmed at startup, refreshed 1-per-10 s round-robin in the background, and polled live every 2 s while Page 3 is active.
-  - **`KEY4` (Page 4 — Grid Detail)**: Side-by-side `VOLT` (`V`), `FREQ.` (`Hz`, `0.01 Hz` precision), and `P.FACTOR` (`cos φ`), polled live every 2 s while Page 4 is active.
-  - **Auto-return & alert override**: Pages 2–4 automatically return to Page 1 after `PAGE_TIMEOUT_SECONDS` (`60` s) without button activity. During an active `>= 75%` or `>= 90%` load alert, the alert takes priority by default; pressing any key (`KEY1`–`KEY4`) grants a temporary `PAGE_TIMEOUT_SECONDS` viewing override for that page (re-alerting immediately if load escalates from `>= 75%` to `>= 90%` siren, and resuming the alert once the timeout expires if load remains `>= 75%`).
 - **Offline notice**: If all fast `FC04` reads fail continuously for 30 seconds, the display switches to a `MODBUS OFFLINE` notice and automatically restores the dashboard on recovery.
+
+### Physical Side-Button Navigation (`KEY1`–`KEY4`)
+
+![4 HAT button screens](docs/images/button-screens.png)
+
+The four active-low tactile side buttons on the Waveshare 2.7" e-Paper HAT V2 switch between four dedicated screens:
+
+- **`KEY1` (`GPIO5` · Page 1 — Dashboard)**: The default `2×4` live power and daily energy overview grid.
+- **`KEY2` (`GPIO6` · Page 2 — Solar Detail)**: Total PV `SOLAR` (`W`) above side-by-side `MPPT 1` and `MPPT 2` voltage (`V`) and current (`A`), updated with glyph-level partial refreshes.
+- **`KEY3` (`GPIO13` · Page 3 — 4 Battery Banks)**: Individual `SBS050` module slots `BAT 1`–`BAT 4` showing module `SoC` (`%`) and live power (`IN <W>` charging, `OUT <W>` discharging, `0 W` idle, `--` if unavailable). All modules are warmed at startup, refreshed 1-per-10 s round-robin in the background, and polled live every **2 s** while Page 3 is active.
+- **`KEY4` (`GPIO19` · Page 4 — Grid Detail)**: Side-by-side `VOLT` (`V`), `FREQ.` (`Hz`, `0.01 Hz` precision via `5241` with `5035` fallback), and `P.FACTOR` (`cos φ`), polled live every **2 s** while Page 4 is active.
+- **Auto-return**: Pages 2–4 automatically return to Page 1 after `PAGE_TIMEOUT_SECONDS` (`60 s`) without button activity.
+
+### High-Load Full-Screen (`>= 75%`) & Inverted Siren (`>= 90%`)
+
+![High-load alert states](docs/images/load-alert-states.png)
+
+- **Threshold-based alert modes**: Evaluated against `MAX_HOME_POWER_W` (`6600 W` default; `<= 0` disables alert modes):
+  - **`>= FULLSCREEN_LOAD_PCT` (`75%`, `4.95 kW` default)**: Switches to a giant full-screen household power readout (value and unit only) updated via glyph-level partial refreshes.
+  - **`>= SIREN_LOAD_PCT` (`90%`, `5.94 kW` default)**: Enters an inverted black/white siren mode that flips screen polarity on every **2 s** poll tick.
+- **Temporary button inspection override**: While an alert is active, pressing any button (`KEY1`–`KEY4`) grants a temporary `PAGE_TIMEOUT_SECONDS` (`60 s`) inspection window for that page. Escalating from `>= 75%` into `>= 90%` siren immediately re-triggers the alert, and once the timeout expires the alert resumes automatically if load remains `>= 75%`.
+- **Automatic recovery**: Stepping back below `90%` returns to normal-polarity full-screen mode; dropping below `75%` restores the active dashboard page with a full anti-ghosting refresh.
 
 ## Optional On-Demand Telemetry (`PNE Values`)
 
@@ -218,7 +235,7 @@ CLI flags: `--once` (poll once and exit), `--preview` (skip SPI/GPIO and write P
 | `13044` | 1 | `uint16` | `0.1 kWh` | `10 s` | Daily grid export (`SHx.0RT` native) |
 | `13045`–`13046` | 2 | `uint32` (swap) | `0.1 kWh` | `10 s` | Total grid export (midnight baseline fallback for `SHx.0RS`) |
 
-When `SUNGROW_UNIT_ID` is unset or `auto`, discovery queries the WiNet-S WebSocket endpoint (`wss://<host>:443/ws/home/overview`) first, then probes `FC04` on register `4999` across candidate unit IDs (`1`–`10`, `247`), defaulting to `1`.
+When `SUNGROW_UNIT_ID` or `SUNGROW_SBS_UNITS` is unset or `auto`, `discover_devices()` queries the WiNet-S WebSocket endpoint (`wss://<host>:443/ws/home/overview`) first to discover both the inverter Unit ID and any `SBS050` battery module Unit IDs (`dev_type == 44`). If unavailable, it falls back to probing `FC04` on register `4999` across candidate inverter unit IDs (`1`–`10`, `247`, defaulting to `1`) and probing `FC04` on register `10740` across candidate `SBS050` unit IDs (`5`–`8`).
 
 ## Troubleshooting & Logs
 
