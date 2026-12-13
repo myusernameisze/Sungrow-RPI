@@ -328,11 +328,14 @@ class SharedModbusPoller:
                 return self._cached_metrics
             return None
 
-    def poll(self, now_monotonic: float | None = None) -> SolarMetrics:
+    def poll(self, now_monotonic: float | None = None, *, active_page: int = 1) -> SolarMetrics:
         """Poll Modbus under lock and update the shared snapshot cache."""
         with self._modbus_lock:
             try:
-                metrics = self._poller.poll(now_monotonic=now_monotonic)
+                if active_page == 1:
+                    metrics = self._poller.poll(now_monotonic=now_monotonic)
+                else:
+                    metrics = self._poller.poll(now_monotonic=now_monotonic, active_page=active_page)
             except (OSError, ConnectionError, ValueError):
                 with self._state_lock:
                     self._online = False

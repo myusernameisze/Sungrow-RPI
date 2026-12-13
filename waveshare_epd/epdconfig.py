@@ -26,10 +26,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
+import functools
 import logging
 import os
 from pathlib import Path
 import time
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,17 @@ DC_PIN = 25
 CS_PIN = 8
 BUSY_PIN = 24
 PWR_PIN = 18
+
+KEY1_PIN = 5   # Physical Pin 29 -> Page 1 (Dashboard)
+KEY2_PIN = 6   # Physical Pin 31 -> Page 2 (Solar Detail)
+KEY3_PIN = 13  # Physical Pin 33 -> Page 3 (4 Battery Banks)
+KEY4_PIN = 19  # Physical Pin 35 -> Page 4 (Grid Detail)
+KEY_PAGE_MAP: tuple[tuple[int, int], ...] = (
+    (KEY1_PIN, 1),
+    (KEY2_PIN, 2),
+    (KEY3_PIN, 3),
+    (KEY4_PIN, 4),
+)
 
 _SPI_CHUNK_SIZE = 4096
 
@@ -49,6 +62,48 @@ def is_raspberry_pi() -> bool:
     except OSError:
         return False
     return "Raspberry Pi" in cpuinfo or "BCM2" in cpuinfo
+
+
+class HatButtons:
+    """Thread-safe active-low listener for Waveshare 2.7" e-Paper HAT V2 KEY1..KEY4."""
+
+    def __init__(
+        self,
+        on_press: Callable[[int], None],
+        enabled: bool = True,
+        button_factory: Callable[[int], Any] | None = None,
+    ) -> None:
+        self._on_press = on_press
+        self._buttons: list[Any] = []
+        if not enabled:
+            return
+
+        try:
+            if button_factory is None:
+                import gpiozero
+
+                def factory(pin: int) -> Any:
+                    return gpiozero.Button(pin, pull_up=True, bounce_time=0.05)
+
+            else:
+                factory = button_factory
+
+            for pin, page in KEY_PAGE_MAP:
+                btn = factory(pin)
+                btn.when_pressed = functools.partial(self._on_press, page)
+                self._buttons.append(btn)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GPIO button initialization failed (%s); continuing without buttons", exc)
+            self.close()
+
+    def close(self) -> None:
+        """Close all opened button instances cleanly."""
+        for btn in self._buttons:
+            try:
+                btn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._buttons.clear()
 
 
 class RaspberryPi:

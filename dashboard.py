@@ -8,6 +8,7 @@ import functools
 import logging
 import os
 from pathlib import Path
+import queue
 import signal
 import sys
 import threading
@@ -17,8 +18,10 @@ from typing import Any, Sequence
 from PIL import Image, ImageDraw, ImageFont
 
 from pne_values import RESPONSE_TIME_INTERVALS
-from sungrow_modbus import SolarMetrics, SungrowPoller
+from sungrow_modbus import BatteryPackMetrics, SolarMetrics, SungrowPoller
 from sungrow_pne import PneProviderRunner, SharedModbusPoller, parse_pne_metrics_filter
+from waveshare_epd import epdconfig
+from waveshare_epd.epdconfig import HatButtons
 
 WIDTH = 264
 HEIGHT = 176
@@ -80,6 +83,8 @@ class DashboardConfig:
     output_png_path: Path = Path("output.png")
     state_path: Path = Path(".state/daily_energy.json")
     error_timeout_seconds: float = 30.0
+    page_timeout_seconds: float = 60.0
+    sbs_units: str = ""
     pne_values_enabled: bool = False
     pne_api_url: str = ""
     pne_api_key: str = ""
@@ -202,6 +207,8 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         save_output_png=_parse_bool(os.environ.get("SAVE_OUTPUT_PNG"), True),
         output_png_path=out_png,
         state_path=state_path,
+        page_timeout_seconds=float(os.environ.get("PAGE_TIMEOUT_SECONDS", "60") or "60"),
+        sbs_units=os.environ.get("SUNGROW_SBS_UNITS", "").strip(),
         pne_values_enabled=pne_values_enabled,
         pne_api_url=pne_api_url,
         pne_api_key=pne_api_key,
@@ -458,6 +465,201 @@ def render(metrics: SolarMetrics) -> Image.Image:
     return canvas
 
 
+@dataclass(frozen=True)
+class BoxLine:
+    """Single centered text line inside a Page 2/3/4 box."""
+
+    text: str
+    font_size: int
+    min_font_size: int
+    y_offset: int
+    max_pad_x: int = 10
+
+
+@dataclass(frozen=True)
+class BoxSpec:
+    """Rectangular monochrome box for detail screens (Pages 2..4)."""
+
+    x: int
+    y: int
+    w: int
+    h: int
+    title: str
+    title_size: int
+    title_y_offset: int
+    content_y0: int
+    lines: tuple[BoxLine, ...]
+
+
+def _format_pack_power(pack: BatteryPackMetrics | None) -> str:
+    if pack is None or pack.power_w is None:
+        return "--"
+    pw = int(pack.power_w)
+    if pw < 0:
+        abs_w = abs(pw)
+        return f"IN {abs_w / 1000.0:.1f} kW" if abs_w >= 10000 else f"IN {abs_w} W"
+    if pw > 0:
+        return f"OUT {pw / 1000.0:.1f} kW" if pw >= 10000 else f"OUT {pw} W"
+    return "0 W"
+
+
+def build_page_boxes(page: int, metrics: SolarMetrics) -> list[BoxSpec]:
+    """Build BoxSpec list for detail screens: Page 2 (Solar), Page 3 (Batteries), Page 4 (Grid)."""
+    if page == 2:
+        solar_val = f"{int(round(metrics.solar_power))} W" if metrics.solar_power is not None else "-- W"
+        m1_v = f"{metrics.mppt1_voltage:.1f} V" if metrics.mppt1_voltage is not None else "-- V"
+        m1_i = f"{metrics.mppt1_current:.1f} A" if metrics.mppt1_current is not None else "-- A"
+        m2_v = f"{metrics.mppt2_voltage:.1f} V" if metrics.mppt2_voltage is not None else "-- V"
+        m2_i = f"{metrics.mppt2_current:.1f} A" if metrics.mppt2_current is not None else "-- A"
+        return [
+            BoxSpec(
+                x=0,
+                y=0,
+                w=WIDTH,
+                h=62,
+                title="SOLAR",
+                title_size=13,
+                title_y_offset=5,
+                content_y0=20,
+                lines=(BoxLine(solar_val, 28, 18, 24, 12),),
+            ),
+            BoxSpec(
+                x=0,
+                y=62,
+                w=132,
+                h=114,
+                title="MPPT 1",
+                title_size=13,
+                title_y_offset=6,
+                content_y0=22,
+                lines=(
+                    BoxLine(m1_v, 22, 14, 34, 10),
+                    BoxLine(m1_i, 22, 14, 72, 10),
+                ),
+            ),
+            BoxSpec(
+                x=132,
+                y=62,
+                w=132,
+                h=114,
+                title="MPPT 2",
+                title_size=13,
+                title_y_offset=6,
+                content_y0=22,
+                lines=(
+                    BoxLine(m2_v, 22, 14, 34, 10),
+                    BoxLine(m2_i, 22, 14, 72, 10),
+                ),
+            ),
+        ]
+
+    if page == 3:
+        slots = ((0, 0, 132, 88), (132, 0, 132, 88), (0, 88, 132, 88), (132, 88, 132, 88))
+        boxes: list[BoxSpec] = []
+        for idx, (bx, by, bw, bh) in enumerate(slots):
+            pack = metrics.battery_packs[idx] if idx < len(metrics.battery_packs) else None
+            soc_text = f"{int(round(pack.soc))}%" if (pack is not None and pack.soc is not None) else "--"
+            pwr_text = _format_pack_power(pack)
+            boxes.append(
+                BoxSpec(
+                    x=bx,
+                    y=by,
+                    w=bw,
+                    h=bh,
+                    title=f"BAT {idx + 1}",
+                    title_size=13,
+                    title_y_offset=5,
+                    content_y0=20,
+                    lines=(
+                        BoxLine(soc_text, 28, 18, 24, 10),
+                        BoxLine(pwr_text, 15, 12, 62, 10),
+                    ),
+                )
+            )
+        return boxes
+
+    if page == 4:
+        v_text = f"{metrics.grid_voltage:.1f}" if metrics.grid_voltage is not None else "--"
+        f_text = f"{metrics.grid_frequency:.2f}" if metrics.grid_frequency is not None else "--"
+        pf_text = f"{metrics.power_factor:.3f}" if metrics.power_factor is not None else "--"
+        return [
+            BoxSpec(
+                x=0,
+                y=0,
+                w=88,
+                h=HEIGHT,
+                title="VOLT",
+                title_size=14,
+                title_y_offset=12,
+                content_y0=30,
+                lines=(
+                    BoxLine(v_text, 25, 16, 68, 8),
+                    BoxLine("V", 16, 12, 132, 8),
+                ),
+            ),
+            BoxSpec(
+                x=88,
+                y=0,
+                w=88,
+                h=HEIGHT,
+                title="FREQ.",
+                title_size=14,
+                title_y_offset=12,
+                content_y0=30,
+                lines=(
+                    BoxLine(f_text, 25, 16, 68, 8),
+                    BoxLine("Hz", 16, 12, 132, 8),
+                ),
+            ),
+            BoxSpec(
+                x=176,
+                y=0,
+                w=88,
+                h=HEIGHT,
+                title="P.FACTOR",
+                title_size=13,
+                title_y_offset=12,
+                content_y0=30,
+                lines=(BoxLine(pf_text, 25, 14, 68, 8),),
+            ),
+        ]
+
+    raise ValueError(f"Unsupported detail page: {page}")
+
+
+def draw_box(draw: ImageDraw.ImageDraw, box: BoxSpec) -> None:
+    """Clear and draw a single detail-screen box onto an existing 1-bit canvas."""
+    draw.rectangle((box.x, box.y, box.x + box.w - 1, box.y + box.h - 1), fill=1, outline=0)
+    cx = box.x + box.w // 2
+    title_font = get_font(box.title_size, bold=True)
+    _draw_centered_text(draw, cx, box.y + box.title_y_offset, box.title, title_font, fill=0)
+
+    for line in box.lines:
+        if not line.text:
+            continue
+        size = line.font_size
+        font = get_font(size, bold=True)
+        bbox = draw.textbbox((0, 0), line.text, font=font)
+        max_w = box.w - line.max_pad_x
+        while size > line.min_font_size and (bbox[2] - bbox[0]) > max_w:
+            size -= 1
+            font = get_font(size, bold=True)
+            bbox = draw.textbbox((0, 0), line.text, font=font)
+        y_adj = box.y + line.y_offset + max(0, (line.font_size - size) // 2)
+        _draw_centered_text(draw, cx, y_adj, line.text, font, fill=0)
+
+
+def render_page(page: int, metrics: SolarMetrics) -> Image.Image:
+    """Render any screen page (1..4) as a 264x176 1-bit image."""
+    if page == 1:
+        return render(metrics)
+    canvas = Image.new("1", (WIDTH, HEIGHT), 1)
+    draw = ImageDraw.Draw(canvas)
+    for box in build_page_boxes(page, metrics):
+        draw_box(draw, box)
+    return canvas
+
+
 def render_fullscreen_power(
     home_power: int | float | None,
     *,
@@ -698,6 +900,39 @@ def build_fullscreen_preclear_canvas(
     return clear_canvas
 
 
+def evaluate_dirty_boxes(
+    displayed: Sequence[BoxSpec] | None,
+    candidate: Sequence[BoxSpec],
+) -> list[BoxSpec]:
+    """Return boxes whose rendered content changed relative to displayed."""
+    if displayed is None or len(displayed) != len(candidate):
+        return list(candidate)
+    return [curr for prev, curr in zip(displayed, candidate) if prev != curr]
+
+
+def build_boxes_preclear_canvas(
+    old_canvas: Image.Image,
+    new_canvas: Image.Image,
+    dirty_boxes: Sequence[BoxSpec],
+) -> Image.Image:
+    """Return a Pass-1 canvas clearing only changed glyph runs inside dirty box interiors."""
+    clear_canvas = old_canvas.copy()
+    old_px = old_canvas.load()
+    new_px = new_canvas.load()
+    draw = ImageDraw.Draw(clear_canvas)
+
+    for box in dirty_boxes:
+        x0 = box.x + 1
+        x1 = box.x + box.w - 2
+        y0 = box.y + box.content_y0
+        y1 = box.y + box.h - 2
+        for band_y0, band_y1 in _ink_row_bands(old_px, new_px, x0, x1, y0, y1):
+            for run_x0, run_x1 in changed_glyph_runs(old_px, new_px, x0, x1, band_y0, band_y1):
+                draw.rectangle((run_x0, band_y0, run_x1, band_y1), fill=1)
+
+    return clear_canvas
+
+
 def evaluate_dirty_tiles(
     displayed: Sequence[TileSpec] | None,
     candidate: Sequence[TileSpec],
@@ -801,6 +1036,13 @@ class EpaperDisplay:
             draw_tile(draw, tile)
         return fresh, self._getbuffer(fresh)
 
+    def _render_boxes_canvas(self, boxes: Sequence[BoxSpec]) -> tuple[Image.Image, bytearray]:
+        fresh = Image.new("1", (WIDTH, HEIGHT), 1)
+        draw = ImageDraw.Draw(fresh)
+        for box in boxes:
+            draw_box(draw, box)
+        return fresh, self._getbuffer(fresh)
+
     def _push_base(self, next_canvas: Image.Image, new_buf: bytearray, *, fast: bool) -> str:
         if self._epd is not None:
             self._sleeping = False
@@ -816,6 +1058,23 @@ class EpaperDisplay:
         self._maybe_save_png()
         return "fast" if fast else "full"
 
+    def _push_partial(self, next_canvas: Image.Image, clear_canvas: Image.Image) -> str:
+        clear_buf = self._getbuffer(clear_canvas)
+        new_buf = self._getbuffer(next_canvas)
+        needs_preclear = clear_buf != self.prev_buf
+
+        if self._epd is not None:
+            self._sleeping = False
+            if needs_preclear:
+                self._epd.display_Partial_Frame(clear_buf)
+            self._epd.display_Partial_Frame(new_buf)
+
+        self.canvas = next_canvas
+        self.prev_buf = bytearray(new_buf)
+        self.partial_count += 1
+        self._maybe_save_png()
+        return "partial-clean" if needs_preclear else "partial"
+
     def show_full(self, tiles: Sequence[TileSpec]) -> str:
         """Redraw all 8 tiles and push a full anti-ghosting base refresh."""
         fresh, new_buf = self._render_fresh_canvas(tiles)
@@ -824,6 +1083,16 @@ class EpaperDisplay:
     def show_fast(self, tiles: Sequence[TileSpec]) -> str:
         """Redraw all 8 tiles and push a fast LUT base refresh."""
         fresh, new_buf = self._render_fresh_canvas(tiles)
+        return self._push_base(fresh, new_buf, fast=True)
+
+    def show_boxes_full(self, boxes: Sequence[BoxSpec]) -> str:
+        """Redraw all detail-page boxes and push a full anti-ghosting base refresh."""
+        fresh, new_buf = self._render_boxes_canvas(boxes)
+        return self._push_base(fresh, new_buf, fast=False)
+
+    def show_boxes_fast(self, boxes: Sequence[BoxSpec]) -> str:
+        """Redraw all detail-page boxes and push a fast LUT base refresh."""
+        fresh, new_buf = self._render_boxes_canvas(boxes)
         return self._push_base(fresh, new_buf, fast=True)
 
     def show_fullscreen_power(
@@ -863,20 +1132,7 @@ class EpaperDisplay:
             return "siren-invert"
 
         clear_canvas = build_fullscreen_preclear_canvas(self.canvas, next_canvas)
-        clear_buf = self._getbuffer(clear_canvas)
-        needs_preclear = clear_buf != self.prev_buf
-
-        if self._epd is not None:
-            self._sleeping = False
-            if needs_preclear:
-                self._epd.display_Partial_Frame(clear_buf)
-            self._epd.display_Partial_Frame(new_buf)
-
-        self.canvas = next_canvas
-        self.prev_buf = bytearray(new_buf)
-        self.partial_count += 1
-        self._maybe_save_png()
-        return "partial-clean" if needs_preclear else "partial"
+        return self._push_partial(next_canvas, clear_canvas)
 
     def show_partial(self, dirty_tiles: Sequence[TileSpec], all_tiles: Sequence[TileSpec]) -> str:
         """Update dirty tiles via glyph-level pre-clear and vendor full-0x24 partial frames."""
@@ -900,22 +1156,35 @@ class EpaperDisplay:
             draw_tile(draw, tile)
 
         clear_canvas = build_preclear_canvas(self.canvas, next_canvas, dirty_tiles)
-        clear_buf = self._getbuffer(clear_canvas)
-        new_buf = self._getbuffer(next_canvas)
+        return self._push_partial(next_canvas, clear_canvas)
 
-        needs_preclear = clear_buf != self.prev_buf
+    def show_boxes_partial(
+        self,
+        dirty_boxes: Sequence[BoxSpec],
+        all_boxes: Sequence[BoxSpec],
+    ) -> str:
+        """Update dirty detail boxes via glyph-level pre-clear and full-0x24 partial frames."""
+        if not dirty_boxes:
+            return "none"
+        if self.prev_buf is None or (
+            self.cfg.full_refresh_every > 0
+            and self.partial_count >= self.cfg.full_refresh_every
+        ):
+            return self.show_boxes_full(all_boxes)
+        if (
+            self.cfg.fast_clean_every > 0
+            and self.partial_count > 0
+            and (self.partial_count % self.cfg.fast_clean_every) == 0
+        ):
+            return self.show_boxes_fast(all_boxes)
 
-        if self._epd is not None:
-            self._sleeping = False
-            if needs_preclear:
-                self._epd.display_Partial_Frame(clear_buf)
-            self._epd.display_Partial_Frame(new_buf)
+        next_canvas = self.canvas.copy()
+        draw = ImageDraw.Draw(next_canvas)
+        for box in dirty_boxes:
+            draw_box(draw, box)
 
-        self.canvas = next_canvas
-        self.prev_buf = bytearray(new_buf)
-        self.partial_count += 1
-        self._maybe_save_png()
-        return "partial-clean" if needs_preclear else "partial"
+        clear_canvas = build_boxes_preclear_canvas(self.canvas, next_canvas, dirty_boxes)
+        return self._push_partial(next_canvas, clear_canvas)
 
     def show_error(self, message: str) -> None:
         """Render a full-screen offline message."""
@@ -968,8 +1237,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _drain_latest_button(button_queue: queue.SimpleQueue[int]) -> int | None:
+    latest: int | None = None
+    while True:
+        try:
+            candidate = button_queue.get_nowait()
+        except queue.Empty:
+            return latest
+        if candidate in (1, 2, 3, 4):
+            latest = candidate
+
+
 def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
-    """Run the 2s Modbus poll & 2s/4s adaptive e-Paper refresh loop."""
+    """Run the 2s Modbus poll & 2s/4s adaptive e-Paper refresh loop with HAT button navigation."""
     if not cfg.host:
         logger.error("SUNGROW_HOST is not set. Configure .env or pass --host.")
         return 2
@@ -980,6 +1260,7 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
         unit_id=cfg.unit_id or None,
         timezone=cfg.timezone,
         state_path=cfg.state_path,
+        sbs_units=cfg.sbs_units or None,
     )
     allowed_metrics = parse_pne_metrics_filter(cfg.pne_metrics) if cfg.pne_values_enabled else None
     shared_poller = SharedModbusPoller(
@@ -989,21 +1270,157 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
     )
     display = EpaperDisplay(cfg)
     stop_event = threading.Event()
+    wake_event = threading.Event()
+    button_queue: queue.SimpleQueue[int] = queue.SimpleQueue()
     pne_runner: PneProviderRunner | None = None
 
     def _handle_sig(_signum: int, _frame: object) -> None:
         stop_event.set()
+        wake_event.set()
+
+    def _on_button_press(page: int) -> None:
+        button_queue.put(page)
+        wake_event.set()
 
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
 
+    buttons = HatButtons(
+        on_press=_on_button_press,
+        enabled=(not cfg.preview_only and epdconfig.is_raspberry_pi()),
+    )
+
+    active_page = 1
+    page_selected_at: float | None = None
+    alert_override_until: float | None = None
+    override_alert_level: str | None = None
+
+    displayed_page: int | None = None
     displayed_tiles: list[TileSpec] | None = None
+    displayed_boxes: list[BoxSpec] | None = None
     fullscreen_tile: TileSpec | None = None
     prev_alert_mode: str | None = None
+    prev_showing_alert = False
     siren_inverted = False
     last_refresh_started_at: float | None = None
     first_error_at: float | None = None
     error_shown = False
+
+    latest_metrics: SolarMetrics | None = None
+    last_poll_monotonic: float | None = None
+    last_poll_page: int | None = None
+    next_poll_at: float | None = None
+    immediate_poll = False
+
+    def _render_page_view(
+        page: int,
+        metrics: SolarMetrics,
+        now_ts: float,
+        *,
+        force_mode: str | None = None,
+        allow_immediate_partial: bool = False,
+    ) -> None:
+        nonlocal displayed_page, displayed_tiles, displayed_boxes, last_refresh_started_at
+
+        if page == 1:
+            candidate = build_tiles(metrics)
+            switching = displayed_page != 1 or displayed_tiles is None
+            if force_mode == "full":
+                t_draw0 = time.monotonic()
+                mode = display.show_full(candidate)
+                draw_ms = (time.monotonic() - t_draw0) * 1000.0
+                logger.info("Display %s refresh in %.0f ms [Page 1: all 8 tiles]", mode, draw_ms)
+                displayed_page = 1
+                displayed_tiles = candidate
+                displayed_boxes = None
+                last_refresh_started_at = now_ts
+                return
+            if force_mode == "fast" or (switching and displayed_page is not None):
+                t_draw0 = time.monotonic()
+                mode = display.show_fast(candidate)
+                draw_ms = (time.monotonic() - t_draw0) * 1000.0
+                logger.info("Display %s refresh in %.0f ms [Page 1: all 8 tiles]", mode, draw_ms)
+                displayed_page = 1
+                displayed_tiles = candidate
+                displayed_boxes = None
+                last_refresh_started_at = now_ts
+                return
+
+            dirty, do_draw, is_full = should_refresh(
+                displayed_tiles,
+                candidate,
+                now_ts,
+                last_refresh_started_at,
+                cfg,
+            )
+            if do_draw:
+                t_draw0 = time.monotonic()
+                if is_full:
+                    mode = display.show_full(candidate)
+                else:
+                    mode = display.show_partial(dirty, candidate)
+                if mode in ("full", "fast"):
+                    changed_summary = "all 8 tiles"
+                else:
+                    changed_summary = ", ".join(
+                        f"{t.title}({t.row},{t.col})={t.value_pair[0]}{t.value_pair[1]}"
+                        for t in dirty
+                    )
+                draw_ms = (time.monotonic() - t_draw0) * 1000.0
+                logger.info("Display %s refresh in %.0f ms [%s]", mode, draw_ms, changed_summary)
+                displayed_page = 1
+                displayed_tiles = candidate
+                displayed_boxes = None
+                last_refresh_started_at = now_ts
+            return
+
+        candidate_boxes = build_page_boxes(page, metrics)
+        switching = displayed_page != page or displayed_boxes is None
+        if force_mode == "full":
+            t_draw0 = time.monotonic()
+            mode = display.show_boxes_full(candidate_boxes)
+            draw_ms = (time.monotonic() - t_draw0) * 1000.0
+            logger.info("Display %s refresh in %.0f ms [Page %d]", mode, draw_ms, page)
+            displayed_page = page
+            displayed_boxes = candidate_boxes
+            displayed_tiles = None
+            last_refresh_started_at = now_ts
+            return
+        if force_mode == "fast" or switching:
+            t_draw0 = time.monotonic()
+            mode = display.show_boxes_fast(candidate_boxes)
+            draw_ms = (time.monotonic() - t_draw0) * 1000.0
+            logger.info("Display %s refresh in %.0f ms [Page %d]", mode, draw_ms, page)
+            displayed_page = page
+            displayed_boxes = candidate_boxes
+            displayed_tiles = None
+            last_refresh_started_at = now_ts
+            return
+
+        dirty_boxes = evaluate_dirty_boxes(displayed_boxes, candidate_boxes)
+        if not dirty_boxes:
+            return
+        elapsed = (
+            now_ts - last_refresh_started_at
+            if last_refresh_started_at is not None
+            else cfg.fast_refresh_interval
+        )
+        if allow_immediate_partial or elapsed + 0.08 >= cfg.fast_refresh_interval:
+            t_draw0 = time.monotonic()
+            mode = display.show_boxes_partial(dirty_boxes, candidate_boxes)
+            draw_ms = (time.monotonic() - t_draw0) * 1000.0
+            changed_summary = ", ".join(b.title for b in dirty_boxes)
+            logger.info(
+                "Display %s refresh in %.0f ms [Page %d: %s]",
+                mode,
+                draw_ms,
+                page,
+                changed_summary,
+            )
+            displayed_page = page
+            displayed_boxes = candidate_boxes
+            displayed_tiles = None
+            last_refresh_started_at = now_ts
 
     try:
         if cfg.pne_values_enabled and not once:
@@ -1019,131 +1436,215 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
             pne_runner.start()
 
         while not stop_event.is_set():
-            poll_started = time.monotonic()
-            try:
-                metrics = shared_poller.poll(now_monotonic=poll_started)
-            except (OSError, ConnectionError, ValueError) as exc:
-                logger.warning("Modbus poll failed: %s", exc)
-                if first_error_at is None:
-                    first_error_at = poll_started
-                if not error_shown and (poll_started - first_error_at) >= cfg.error_timeout_seconds:
-                    display.show_error(f"Inverter unreachable at {cfg.host}:{cfg.port}")
-                    displayed_tiles = None
-                    fullscreen_tile = None
-                    prev_alert_mode = None
-                    siren_inverted = False
-                    last_refresh_started_at = None
-                    error_shown = True
-                if once:
-                    return 1
-            else:
-                first_error_at = None
-                was_error = error_shown
-                error_shown = False
-                candidate = build_tiles(metrics)
-                alert_mode = classify_load_alert(metrics.home_power, cfg)
+            if hasattr(wake_event, "clear"):
+                wake_event.clear()
 
-                if alert_mode == "siren":
-                    siren_inverted = True if prev_alert_mode != "siren" else not siren_inverted
-                    t_draw0 = time.monotonic()
-                    mode = display.show_fullscreen_power(
-                        metrics.home_power,
-                        inverted=siren_inverted,
-                        force_base=was_error,
-                    )
-                    draw_ms = (time.monotonic() - t_draw0) * 1000.0
-                    val_str, unit_str = power(metrics.home_power)
-                    logger.info(
-                        "Display %s refresh in %.0f ms [CASA=%s%s siren=%s]",
-                        mode,
-                        draw_ms,
-                        val_str,
-                        unit_str,
-                        "inverted" if siren_inverted else "normal",
-                    )
-                    prev_alert_mode = "siren"
-                    displayed_tiles = None
-                    fullscreen_tile = None
-                    last_refresh_started_at = poll_started
-                elif alert_mode == "fullscreen":
-                    siren_inverted = False
-                    displayed_tiles = None
-                    entering_fullscreen = prev_alert_mode != "fullscreen"
-                    if entering_fullscreen:
-                        do_draw = True
+            pressed_page = _drain_latest_button(button_queue)
+            if pressed_page is not None:
+                now_btn = time.monotonic()
+                active_page = pressed_page
+                page_selected_at = now_btn if active_page != 1 else None
+
+                if latest_metrics is not None and not error_shown:
+                    cur_alert = classify_load_alert(latest_metrics.home_power, cfg)
+                    if cur_alert in ("fullscreen", "siren"):
+                        alert_override_until = now_btn + cfg.page_timeout_seconds
+                        override_alert_level = cur_alert
                     else:
-                        _, do_draw, _ = should_refresh(
-                            [fullscreen_tile] if fullscreen_tile is not None else None,
-                            [candidate[0]],
-                            poll_started,
-                            last_refresh_started_at,
-                            cfg,
+                        alert_override_until = None
+                        override_alert_level = None
+
+                    if (
+                        last_poll_monotonic is not None
+                        and (now_btn - last_poll_monotonic) < cfg.poll_interval
+                        and (displayed_page != active_page or prev_showing_alert)
+                    ):
+                        _render_page_view(
+                            active_page,
+                            latest_metrics,
+                            now_btn,
+                            force_mode="fast",
                         )
-                    if do_draw:
+                        prev_showing_alert = False
+                        prev_alert_mode = "normal"
+                        fullscreen_tile = None
+                        siren_inverted = False
+                        if active_page in (3, 4) and last_poll_page != active_page:
+                            immediate_poll = True
+
+            now_loop = time.monotonic()
+            should_poll_now = immediate_poll or next_poll_at is None or now_loop >= next_poll_at
+
+            if should_poll_now:
+                was_immediate = immediate_poll
+                immediate_poll = False
+                poll_started = now_loop
+                try:
+                    metrics = shared_poller.poll(
+                        now_monotonic=poll_started,
+                        active_page=active_page,
+                    )
+                except (OSError, ConnectionError, ValueError) as exc:
+                    logger.warning("Modbus poll failed: %s", exc)
+                    if first_error_at is None:
+                        first_error_at = poll_started
+                    if not error_shown and (poll_started - first_error_at) >= cfg.error_timeout_seconds:
+                        display.show_error(f"Inverter unreachable at {cfg.host}:{cfg.port}")
+                        displayed_page = None
+                        displayed_tiles = None
+                        displayed_boxes = None
+                        fullscreen_tile = None
+                        prev_alert_mode = None
+                        prev_showing_alert = False
+                        siren_inverted = False
+                        last_refresh_started_at = None
+                        error_shown = True
+                    if once:
+                        return 1
+                else:
+                    first_error_at = None
+                    was_error = error_shown
+                    error_shown = False
+                    latest_metrics = metrics
+                    last_poll_monotonic = poll_started
+                    last_poll_page = active_page
+
+                    if (
+                        active_page != 1
+                        and page_selected_at is not None
+                        and (poll_started - page_selected_at) >= cfg.page_timeout_seconds
+                    ):
+                        active_page = 1
+                        page_selected_at = None
+
+                    candidate = build_tiles(metrics)
+                    alert_mode = classify_load_alert(metrics.home_power, cfg)
+
+                    show_alert = False
+                    if alert_mode == "normal":
+                        alert_override_until = None
+                        override_alert_level = None
+                    else:
+                        if alert_mode == "siren" and override_alert_level == "fullscreen":
+                            alert_override_until = None
+                            override_alert_level = None
+                        if alert_override_until is not None and poll_started < alert_override_until:
+                            show_alert = False
+                        else:
+                            alert_override_until = None
+                            override_alert_level = None
+                            show_alert = True
+                            active_page = 1
+                            page_selected_at = None
+
+                    if show_alert and alert_mode == "siren":
+                        siren_inverted = True if prev_alert_mode != "siren" else not siren_inverted
                         t_draw0 = time.monotonic()
                         mode = display.show_fullscreen_power(
                             metrics.home_power,
-                            inverted=False,
-                            force_base=entering_fullscreen,
+                            inverted=siren_inverted,
+                            force_base=was_error,
                         )
                         draw_ms = (time.monotonic() - t_draw0) * 1000.0
                         val_str, unit_str = power(metrics.home_power)
                         logger.info(
-                            "Display %s refresh in %.0f ms [CASA=%s%s fullscreen]",
+                            "Display %s refresh in %.0f ms [CASA=%s%s siren=%s]",
                             mode,
                             draw_ms,
                             val_str,
                             unit_str,
+                            "inverted" if siren_inverted else "normal",
                         )
-                        fullscreen_tile = candidate[0]
-                        last_refresh_started_at = poll_started
-                    prev_alert_mode = "fullscreen"
-                else:
-                    if prev_alert_mode in ("fullscreen", "siren"):
+                        prev_alert_mode = "siren"
+                        prev_showing_alert = True
+                        displayed_page = None
                         displayed_tiles = None
+                        displayed_boxes = None
                         fullscreen_tile = None
-                        siren_inverted = False
-                    dirty, do_draw, is_full = should_refresh(
-                        displayed_tiles,
-                        candidate,
-                        poll_started,
-                        last_refresh_started_at,
-                        cfg,
-                    )
-                    if do_draw:
-                        t_draw0 = time.monotonic()
-                        if is_full:
-                            mode = display.show_full(candidate)
-                        else:
-                            mode = display.show_partial(dirty, candidate)
-                        if mode in ("full", "fast"):
-                            changed_summary = "all 8 tiles"
-                        else:
-                            changed_summary = ", ".join(
-                                f"{t.title}({t.row},{t.col})={t.value_pair[0]}{t.value_pair[1]}"
-                                for t in dirty
-                            )
-                        draw_ms = (time.monotonic() - t_draw0) * 1000.0
-                        logger.info(
-                            "Display %s refresh in %.0f ms [%s]",
-                            mode,
-                            draw_ms,
-                            changed_summary,
-                        )
-                        displayed_tiles = candidate
                         last_refresh_started_at = poll_started
-                    prev_alert_mode = "normal"
+                    elif show_alert and alert_mode == "fullscreen":
+                        siren_inverted = False
+                        displayed_page = None
+                        displayed_tiles = None
+                        displayed_boxes = None
+                        entering_fullscreen = prev_alert_mode != "fullscreen"
+                        if entering_fullscreen or was_error:
+                            do_draw = True
+                        else:
+                            _, do_draw, _ = should_refresh(
+                                [fullscreen_tile] if fullscreen_tile is not None else None,
+                                [candidate[0]],
+                                poll_started,
+                                last_refresh_started_at,
+                                cfg,
+                            )
+                        if do_draw:
+                            t_draw0 = time.monotonic()
+                            mode = display.show_fullscreen_power(
+                                metrics.home_power,
+                                inverted=False,
+                                force_base=(entering_fullscreen and not was_error),
+                            )
+                            draw_ms = (time.monotonic() - t_draw0) * 1000.0
+                            val_str, unit_str = power(metrics.home_power)
+                            logger.info(
+                                "Display %s refresh in %.0f ms [CASA=%s%s fullscreen]",
+                                mode,
+                                draw_ms,
+                                val_str,
+                                unit_str,
+                            )
+                            fullscreen_tile = candidate[0]
+                            last_refresh_started_at = poll_started
+                        prev_alert_mode = "fullscreen"
+                        prev_showing_alert = True
+                    else:
+                        exiting_alert_to_normal = prev_showing_alert and alert_mode == "normal"
+                        if exiting_alert_to_normal or was_error:
+                            displayed_page = None
+                            displayed_tiles = None
+                            displayed_boxes = None
+                            fullscreen_tile = None
+                            siren_inverted = False
+                            force_mode: str | None = "full"
+                        elif prev_showing_alert:
+                            # Transitioning directly from alert to overridden page via button
+                            displayed_page = None
+                            displayed_tiles = None
+                            displayed_boxes = None
+                            fullscreen_tile = None
+                            siren_inverted = False
+                            force_mode = "fast"
+                        else:
+                            force_mode = None
 
-                if once:
-                    return 0
+                        _render_page_view(
+                            active_page,
+                            metrics,
+                            poll_started,
+                            force_mode=force_mode,
+                            allow_immediate_partial=was_immediate,
+                        )
+                        prev_showing_alert = False
+                        prev_alert_mode = "normal"
+
+                    if once:
+                        return 0
+
+                next_poll_at = poll_started + cfg.poll_interval
 
             if stop_event.is_set():
                 break
-            sleep_for = cfg.poll_interval - (time.monotonic() - poll_started)
+            if not button_queue.empty():
+                continue
+            sleep_for = max(0.0, (next_poll_at or time.monotonic()) - time.monotonic())
             if sleep_for > 0:
-                stop_event.wait(sleep_for)
+                woke = wake_event.wait(sleep_for)
+                if woke and not hasattr(wake_event, "clear"):
+                    break
         return 0
     finally:
+        buttons.close()
         if pne_runner is not None:
             pne_runner.stop()
         shared_poller.close()

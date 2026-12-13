@@ -6,24 +6,43 @@ import base64
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import logging
 import os
 from pathlib import Path
 import socket
 import ssl
 import struct
 import time
+from typing import Sequence
 from zoneinfo import ZoneInfo
 
 _WS_TIMEOUT = 1.5
 _PROBE_TIMEOUT = 0.35
 _MODBUS_TIMEOUT = 2.0
 _CANDIDATE_UNITS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 247)
+_SBS_CANDIDATE_UNITS = (5, 6, 7, 8)
+_SBS_SENTINELS = (65535, 32767, -32768)
 _FC_INPUT_REGISTERS = 4
 _TX_GAP_SECONDS = 0.012
+
+logger = logging.getLogger(__name__)
 
 
 class ModbusError(Exception):
     """Raised when a Modbus response is malformed or returns an exception code."""
+
+
+@dataclass(frozen=True)
+class BatteryPackMetrics:
+    """Telemetry snapshot for an individual SBS050 battery module."""
+
+    unit_id: int
+    soc: float | None
+    voltage: float | None
+    current: float | None
+    power_w: int | None
+    temperature: float | None = None
+    soh: int | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +74,8 @@ class SolarMetrics:
     battery_charge_today: float | None = None
     battery_discharge_today: float | None = None
     total_pv_energy: float | None = None
+    power_factor: float | None = None
+    battery_packs: tuple[BatteryPackMetrics, ...] = ()
 
 
 def _recv_exact(sock: socket.socket, n: int, buf: bytearray) -> bytes | None:
@@ -139,7 +160,7 @@ def _parse_dev_type(raw: object) -> int | None:
         return None
 
 
-def _discover_winet_ws(host: str) -> int | None:
+def _discover_winet_ws_devices(host: str) -> tuple[int | None, tuple[int, ...]]:
     ctx = ssl._create_unverified_context()
     raw_sock: socket.socket | None = None
     tls_sock: ssl.SSLSocket | None = None
@@ -164,16 +185,16 @@ def _discover_winet_ws(host: str) -> int | None:
         while b"\r\n\r\n" not in buf:
             chunk = tls_sock.recv(4096)
             if not chunk:
-                return None
+                return None, ()
             buf.extend(chunk)
             if len(buf) > 16384:
-                return None
+                return None, ()
         hdr_end = buf.index(b"\r\n\r\n") + 4
         http_hdr = bytes(buf[:hdr_end]).decode("latin-1")
         del buf[:hdr_end]
         status_line = http_hdr.split("\r\n", 1)[0]
         if "101" not in status_line:
-            return None
+            return None, ()
 
         _ws_send_frame(
             tls_sock,
@@ -182,11 +203,11 @@ def _discover_winet_ws(host: str) -> int | None:
         )
         conn_raw = _ws_recv_text(tls_sock, buf)
         if not conn_raw:
-            return None
+            return None, ()
         conn_msg = json.loads(conn_raw)
         tok = (conn_msg.get("result_data") or {}).get("token")
         if not isinstance(tok, str) or not tok:
-            return None
+            return None, ()
 
         _ws_send_frame(
             tls_sock,
@@ -203,17 +224,18 @@ def _discover_winet_ws(host: str) -> int | None:
         )
         list_raw = _ws_recv_text(tls_sock, buf)
         if not list_raw:
-            return None
+            return None, ()
         list_msg = json.loads(list_raw)
         result_data = list_msg.get("result_data")
         if not isinstance(result_data, dict):
-            return None
+            return None, ()
         dev_list = result_data.get("list")
         if not isinstance(dev_list, list):
-            return None
+            return None, ()
 
         inv_unit: int | None = None
         fallback_inv: int | None = None
+        sbs_units: list[int] = []
         for item in dev_list:
             if not isinstance(item, dict):
                 continue
@@ -223,6 +245,8 @@ def _discover_winet_ws(host: str) -> int | None:
             dev_type = _parse_dev_type(item.get("dev_type"))
             model = str(item.get("dev_model") or "").upper()
             if dev_type == 44 or "SBS" in model:
+                if addr not in sbs_units:
+                    sbs_units.append(addr)
                 continue
             if dev_type == 35 or "SH" in model or "SG" in model:
                 if inv_unit is None:
@@ -230,9 +254,9 @@ def _discover_winet_ws(host: str) -> int | None:
             elif fallback_inv is None:
                 fallback_inv = addr
 
-        return inv_unit if inv_unit is not None else fallback_inv
+        return (inv_unit if inv_unit is not None else fallback_inv), tuple(sbs_units)
     except (OSError, ValueError, KeyError, TypeError, ssl.SSLError):
-        return None
+        return None, ()
     finally:
         for sock in (tls_sock, raw_sock):
             if sock is not None:
@@ -240,6 +264,10 @@ def _discover_winet_ws(host: str) -> int | None:
                     sock.close()
                 except OSError:
                     pass
+
+
+def _discover_winet_ws(host: str) -> int | None:
+    return _discover_winet_ws_devices(host)[0]
 
 
 def _probe_modbus_unit(host: str, port: int) -> int | None:
@@ -299,15 +327,74 @@ def _probe_modbus_unit(host: str, port: int) -> int | None:
                 pass
 
 
+def discover_devices(host: str, port: int = 502) -> tuple[int, tuple[int, ...]]:
+    """Discover inverter Modbus Unit ID and SBS battery module unit IDs via WiNet-S WSS or probe."""
+    if not host:
+        return 1, ()
+    ws_unit, ws_sbs = _discover_winet_ws_devices(host)
+    if ws_unit is not None:
+        return ws_unit, ws_sbs
+    probed = _probe_modbus_unit(host, port)
+    return (probed if probed is not None else 1), ws_sbs
+
+
 def discover_unit_id(host: str, port: int = 502) -> int:
     """Discover the inverter Modbus Unit ID via WiNet-S WSS or FC04 probe, defaulting to 1."""
-    if not host:
-        return 1
-    ws_unit = _discover_winet_ws(host)
-    if ws_unit is not None:
-        return ws_unit
-    probed = _probe_modbus_unit(host, port)
-    return probed if probed is not None else 1
+    return discover_devices(host, port)[0]
+
+
+def parse_sbs_units(raw: Sequence[int] | str | None) -> tuple[int, ...] | None:
+    """Parse SBS battery unit IDs; returns None for auto-discovery or () for 'none'."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or text.lower() == "auto":
+            return None
+        if text.lower() == "none":
+            return ()
+        items = [tok.strip() for tok in text.split(",") if tok.strip()]
+        if not items:
+            return None
+        parsed: list[int] = []
+        for item in items:
+            uid = int(item)
+            if not 1 <= uid <= 247:
+                raise ValueError(f"SUNGROW_SBS_UNITS unit ID out of range 1..247: {uid}")
+            if uid not in parsed:
+                parsed.append(uid)
+        return tuple(parsed)
+
+    parsed_seq: list[int] = []
+    for raw_uid in raw:
+        uid = int(raw_uid)
+        if not 1 <= uid <= 247:
+            raise ValueError(f"SBS unit ID out of range 1..247: {uid}")
+        if uid not in parsed_seq:
+            parsed_seq.append(uid)
+    return tuple(parsed_seq)
+
+
+def decode_battery_pack(unit_id: int, raw: bytes) -> BatteryPackMetrics:
+    """Decode SBS050 FC04 (10740, 5) 10-byte payload into BatteryPackMetrics."""
+    if len(raw) != 10:
+        raise ValueError(f"Expected 10 bytes for SBS050 FC04 (10740, 5), got {len(raw)}")
+    v_raw, i_raw, t_raw, soc_raw, soh_raw = struct.unpack(">HhhHH", raw)
+    voltage = None if v_raw in _SBS_SENTINELS else round(v_raw / 10.0, 1)
+    current = None if i_raw in _SBS_SENTINELS else round(i_raw / 10.0, 1)
+    temperature = None if t_raw in _SBS_SENTINELS else round(t_raw / 10.0, 1)
+    soc = None if (soc_raw in _SBS_SENTINELS or soc_raw > 1000) else round(soc_raw / 10.0, 1)
+    soh = None if (soh_raw in _SBS_SENTINELS or soh_raw > 100) else int(soh_raw)
+    power_w = int(round(voltage * current)) if (voltage is not None and current is not None) else None
+    return BatteryPackMetrics(
+        unit_id=unit_id,
+        soc=soc,
+        voltage=voltage,
+        current=current,
+        power_w=power_w,
+        temperature=temperature,
+        soh=soh,
+    )
 
 
 def resolve_unit_id(host: str, port: int = 502, configured_unit_id: str | int | None = None) -> int:
@@ -505,6 +592,7 @@ class SungrowPoller:
         energy_interval: float = 10.0,
         state_path: str | Path = ".state/daily_energy.json",
         timeout: float = _MODBUS_TIMEOUT,
+        sbs_units: Sequence[int] | str | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -513,6 +601,14 @@ class SungrowPoller:
         self.energy_interval = float(energy_interval)
         self.timeout = float(timeout)
         self.baseline = DailyEnergyBaseline(state_path=state_path, timezone=timezone)
+
+        self._configured_sbs_units = parse_sbs_units(sbs_units)
+        self._sbs_units: tuple[int, ...] = self._configured_sbs_units or ()
+        self._sbs_resolved: bool = self._configured_sbs_units is not None
+        self._discovered_sbs_units: tuple[int, ...] = ()
+        self._sbs_initialized = False
+        self._sbs_cache: dict[int, BatteryPackMetrics] = {}
+        self._sbs_rr_idx = 0
 
         self._sock: socket.socket | None = None
         self._buf = bytearray()
@@ -530,6 +626,7 @@ class SungrowPoller:
             "inverter_temp": None,
             "grid_voltage": None,
             "grid_frequency": None,
+            "power_factor": None,
             "total_pv_energy": None,
             "battery_voltage": None,
             "battery_current": None,
@@ -548,8 +645,51 @@ class SungrowPoller:
 
     def _ensure_unit_id(self) -> int:
         if self.unit_id is None:
-            self.unit_id = resolve_unit_id(self.host, self.port, self.configured_unit_id)
+            if self.configured_unit_id is None or str(self.configured_unit_id).strip().lower() in (
+                "",
+                "auto",
+            ):
+                inv_uid, sbs_units = discover_devices(self.host, self.port)
+                self.unit_id = inv_uid
+                self._discovered_sbs_units = sbs_units
+            else:
+                self.unit_id = resolve_unit_id(self.host, self.port, self.configured_unit_id)
         return self.unit_id
+
+    def _ensure_sbs_units(self) -> tuple[int, ...]:
+        if self._sbs_resolved:
+            return self._sbs_units
+        if self.unit_id is None:
+            self._sbs_units = ()
+            self._sbs_resolved = True
+            return self._sbs_units
+        if self._discovered_sbs_units:
+            self._sbs_units = self._discovered_sbs_units
+            self._sbs_resolved = True
+            return self._sbs_units
+        if self.configured_unit_id is not None and str(self.configured_unit_id).strip().lower() not in (
+            "",
+            "auto",
+        ):
+            _, ws_sbs = _discover_winet_ws_devices(self.host)
+            if ws_sbs:
+                self._sbs_units = ws_sbs
+                self._sbs_resolved = True
+                return self._sbs_units
+
+        found: list[int] = []
+        for cand in _SBS_CANDIDATE_UNITS:
+            try:
+                raw = self._read_raw_block(cand, 10740, 5)
+                self._sbs_cache[cand] = decode_battery_pack(cand, raw)
+                found.append(cand)
+            except (ModbusError, ValueError, OSError, ConnectionError):
+                pass
+        self._sbs_units = tuple(found)
+        self._sbs_resolved = True
+        if found:
+            self._sbs_initialized = True
+        return self._sbs_units
 
     def _ensure_socket(self) -> socket.socket:
         if self._sock is None:
@@ -559,17 +699,16 @@ class SungrowPoller:
             self._buf.clear()
         return self._sock
 
-    def _read_block(self, address: int, count: int) -> bytes:
+    def _read_raw_block(self, unit_id: int, address: int, count: int) -> bytes:
         now = time.monotonic()
         elapsed = now - self._last_tx_monotonic
         if self._last_tx_monotonic > 0.0 and elapsed < _TX_GAP_SECONDS:
             time.sleep(_TX_GAP_SECONDS - elapsed)
 
-        uid = self._ensure_unit_id()
         sock = self._ensure_socket()
         self._tx_id = self._tx_id % 65535 + 1
         try:
-            data = read_input_registers(sock, self._buf, uid, address, count, self._tx_id)
+            data = read_input_registers(sock, self._buf, unit_id, address, count, self._tx_id)
         except (OSError, ConnectionError):
             self.close()
             raise
@@ -577,14 +716,45 @@ class SungrowPoller:
             self._last_tx_monotonic = time.monotonic()
         return data
 
+    def _read_block(self, address: int, count: int) -> bytes:
+        uid = self._ensure_unit_id()
+        return self._read_raw_block(uid, address, count)
+
     def _try_read_block(self, address: int, count: int) -> bytes | None:
         try:
             return self._read_block(address, count)
         except ModbusError:
             return None
 
-    def poll(self, now_monotonic: float | None = None) -> SolarMetrics:
-        """Read fast registers (and energy registers every `energy_interval` s)."""
+    def _poll_grid_detail(self) -> None:
+        b_grid_v = self._try_read_block(5018, 1)
+        b_pf_f = self._try_read_block(5034, 2)
+        if b_pf_f is not None:
+            pf = decode_register(b_pf_f[0:2], "int16", 0.001)
+            freq_fb = decode_register(b_pf_f[2:4], "uint16", 0.1)
+        else:
+            b_pf = self._try_read_block(5034, 1)
+            b_f_fb = self._try_read_block(5035, 1)
+            pf = decode_register(b_pf, "int16", 0.001) if b_pf else None
+            freq_fb = decode_register(b_f_fb, "uint16", 0.1) if b_f_fb else None
+        b_freq_hi = self._try_read_block(5241, 1)
+        freq_hi = decode_register(b_freq_hi, "uint16", 0.01) if b_freq_hi else None
+
+        self._energy_cache["grid_voltage"] = (
+            decode_register(b_grid_v, "uint16", 0.1) if b_grid_v else None
+        )
+        self._energy_cache["power_factor"] = pf
+        self._energy_cache["grid_frequency"] = freq_hi if freq_hi is not None else freq_fb
+
+    def _poll_sbs_unit(self, uid: int) -> None:
+        try:
+            raw = self._read_raw_block(uid, 10740, 5)
+            self._sbs_cache[uid] = decode_battery_pack(uid, raw)
+        except (ModbusError, ValueError, OSError, ConnectionError) as exc:
+            logger.debug("SBS unit %d FC04 (10740,5) poll failed: %s", uid, exc)
+
+    def poll(self, now_monotonic: float | None = None, *, active_page: int = 1) -> SolarMetrics:
+        """Read fast registers (and energy / page-specific registers on dual cadence)."""
         mono = time.monotonic() if now_monotonic is None else now_monotonic
 
         b_mppt = self._try_read_block(5010, 4)
@@ -600,6 +770,8 @@ class SungrowPoller:
         b_soc = self._try_read_block(13022, 1)
         if all(b is None for b in (b_mppt, b_dc, b_batt_p, b_load, b_soc)):
             self.unit_id = None
+            if self._configured_sbs_units is None:
+                self._sbs_resolved = False
             self.close()
             raise ConnectionError("All Modbus FC04 fast blocks failed")
 
@@ -615,18 +787,21 @@ class SungrowPoller:
         )
         battery_soc = decode_register(b_soc, "uint16", 0.1) if b_soc else None
 
-        if (
+        is_energy_due = (
             self._last_energy_poll is None
             or (mono - self._last_energy_poll) >= self.energy_interval
-        ):
+        )
+
+        if active_page == 4 or is_energy_due:
+            self._poll_grid_detail()
+
+        if is_energy_due:
             b_pv = self._try_read_block(13001, 1)
             b_dis = self._try_read_block(13025, 1)
             b_imp = self._try_read_block(13035, 3)
             b_chg = self._try_read_block(13039, 1)
             b_exp = self._try_read_block(13044, 3)
             b_inv_t = self._try_read_block(5007, 1)
-            b_grid_v = self._try_read_block(5018, 1)
-            b_grid_f = self._try_read_block(5035, 1)
             b_tot_pv = self._try_read_block(13002, 2)
             b_batt_vi = self._try_read_block(13019, 2)
             b_batt_st = self._try_read_block(13023, 2)
@@ -655,12 +830,6 @@ class SungrowPoller:
             self._energy_cache["inverter_temp"] = (
                 decode_register(b_inv_t, "int16", 0.1) if b_inv_t else None
             )
-            self._energy_cache["grid_voltage"] = (
-                decode_register(b_grid_v, "uint16", 0.1) if b_grid_v else None
-            )
-            self._energy_cache["grid_frequency"] = (
-                decode_register(b_grid_f, "uint16", 0.1) if b_grid_f else None
-            )
             self._energy_cache["total_pv_energy"] = (
                 decode_register(b_tot_pv, "uint32", 0.1, swap=True) if b_tot_pv else None
             )
@@ -677,6 +846,25 @@ class SungrowPoller:
                 decode_register(b_batt_st[2:4], "int16", 0.1) if b_batt_st else None
             )
             self._last_energy_poll = mono
+
+        if active_page == 3:
+            sbs_units = self._ensure_sbs_units()
+            for uid in sbs_units:
+                self._poll_sbs_unit(uid)
+            self._sbs_initialized = True
+        elif is_energy_due:
+            sbs_units = self._ensure_sbs_units()
+            if sbs_units:
+                if not self._sbs_initialized:
+                    for uid in sbs_units:
+                        self._poll_sbs_unit(uid)
+                    self._sbs_initialized = True
+                else:
+                    uid = sbs_units[self._sbs_rr_idx % len(sbs_units)]
+                    self._sbs_rr_idx = (self._sbs_rr_idx + 1) % len(sbs_units)
+                    self._poll_sbs_unit(uid)
+            else:
+                self._sbs_initialized = True
 
         if all(v is not None for v in (mppt1_v, mppt1_i, mppt2_v, mppt2_i)):
             solar_power: int | None = int(mppt1_v * mppt1_i) + int(mppt2_v * mppt2_i)  # type: ignore[operator]
@@ -716,6 +904,10 @@ class SungrowPoller:
             )
         else:
             home_energy_today = None
+
+        battery_packs = tuple(
+            self._sbs_cache[uid] for uid in self._sbs_units if uid in self._sbs_cache
+        )
 
         return SolarMetrics(
             timestamp=time.time(),
@@ -779,4 +971,10 @@ class SungrowPoller:
                 if self._energy_cache["total_pv_energy"] is not None
                 else None
             ),
+            power_factor=(
+                float(self._energy_cache["power_factor"])
+                if self._energy_cache["power_factor"] is not None
+                else None
+            ),
+            battery_packs=battery_packs,
         )

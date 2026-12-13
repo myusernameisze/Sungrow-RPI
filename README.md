@@ -32,6 +32,12 @@ The `264×176` display is divided into a `2×4` grid of `66×88` tiles:
 - **Automatic `SHx.0RT` & `SHx.0RS` daily grid totals**: On `SHx.0RT` inverters, daily import (`13035`) and export (`13044`) registers report directly. On `SHx.0RS` firmwares where those daily registers stay `0.0`, `Sungrow-RPI` tracks a local midnight baseline against cumulative registers `13036–13037` and `13045–13046`, persisted in `.state/daily_energy.json` (`0600` permissions) using `TIME_ZONE`, and reports `max(daily_reg, total - midnight_base)`.
 - **Derived daily consumption (`CONS.`)**: Computed as `max(0.0, PV_today - Export_today + Import_today - Batt_Charge_today + Batt_Discharge_today)`.
 - **High-load full-screen (`>= 75%`) & inverted siren (`>= 90%`)**: When household load (`CASA`) reaches `FULLSCREEN_LOAD_PCT` (`75%` of `MAX_HOME_POWER_W`, `4.95 kW` by default on `6.6 kW`), the display switches to a giant full-screen power readout (value and unit only) using glyph-level partial updates. At `>= SIREN_LOAD_PCT` (`90%`, `5.94 kW` by default), it enters an inverted black/white siren mode that flips polarity on every poll tick, automatically stepping back to normal full-screen below `90%` and restoring the 8-tile dashboard via a full anti-ghosting refresh below `75%`.
+- **4 physical side-button screens (`KEY1`–`KEY4`) with 60 s auto-return & alert override**:
+  - **`KEY1` (Page 1 — Dashboard)**: The default `2×4` overview grid above.
+  - **`KEY2` (Page 2 — Solar Detail)**: Total PV `SOLAR` (`W`), `MPPT 1` (`V` / `A`), and `MPPT 2` (`V` / `A`), updated with glyph-level partial refreshes.
+  - **`KEY3` (Page 3 — 4 Battery Banks)**: Individual `SBS050` module slots `BAT 1`–`BAT 4` showing module `SoC` (`%`) and live charge/discharge power (`IN <W>` when charging, `OUT <W>` when discharging, `0 W` when idle, `--` if unavailable). All modules are warmed at startup, refreshed 1-per-10 s round-robin in the background, and polled live every 2 s while Page 3 is active.
+  - **`KEY4` (Page 4 — Grid Detail)**: Side-by-side `VOLT` (`V`), `FREQ.` (`Hz`, `0.01 Hz` precision), and `P.FACTOR` (`cos φ`), polled live every 2 s while Page 4 is active.
+  - **Auto-return & alert override**: Pages 2–4 automatically return to Page 1 after `PAGE_TIMEOUT_SECONDS` (`60` s) without button activity. During an active `>= 75%` or `>= 90%` load alert, the alert takes priority by default; pressing any key (`KEY1`–`KEY4`) grants a temporary `PAGE_TIMEOUT_SECONDS` viewing override for that page (re-alerting immediately if load escalates from `>= 75%` to `>= 90%` siren, and resuming the alert once the timeout expires if load remains `>= 75%`).
 - **Offline notice**: If all fast `FC04` reads fail continuously for 30 seconds, the display switches to a `MODBUS OFFLINE` notice and automatically restores the dashboard on recovery.
 
 ## Optional On-Demand Telemetry (`PNE Values`)
@@ -93,6 +99,10 @@ The `264×176` display is divided into a `2×4` grid of `66×88` tiles:
    | `RST` | 11 | `GPIO17` |
    | `BUSY` | 18 | `GPIO24` |
    | `PWR` | 12 | `GPIO18` |
+   | `KEY1` (Page 1 — Dashboard) | 29 | `GPIO5` (active-low) |
+   | `KEY2` (Page 2 — Solar Detail) | 31 | `GPIO6` (active-low) |
+   | `KEY3` (Page 3 — Battery Banks) | 33 | `GPIO13` (active-low) |
+   | `KEY4` (Page 4 — Grid Detail) | 35 | `GPIO19` (active-low) |
 
 3. **Sungrow SH inverter with WiNet-S / WiNet-S2** on the same LAN and **Modbus TCP port `502` enabled**:
    1. Assign the WiNet-S dongle a static IP or DHCP reservation on your router (e.g., `192.0.2.10`).
@@ -153,10 +163,12 @@ CLI flags: `--once` (poll once and exit), `--preview` (skip SPI/GPIO and write P
 | `SUNGROW_HOST` | `192.0.2.10` (`.env.example`) | Inverter / WiNet-S IP or hostname (required at runtime) |
 | `SUNGROW_PORT` | `502` | Modbus TCP port |
 | `SUNGROW_UNIT_ID` | *(empty / `auto`)* | Modbus Unit ID (`1`–`247`); auto-discovered via WiNet-S WSS or `FC04` probe if empty |
+| `SUNGROW_SBS_UNITS` | *(empty / `auto`)* | Comma-separated `SBS050` battery unit IDs (e.g. `5,6,7,8`), `none` to disable, or auto-discovered if empty |
 | `TIME_ZONE` | `Europe/Rome` | IANA timezone for local midnight daily energy baseline rollover |
 | `POLL_INTERVAL` | `2.0` | Seconds between fast Modbus poll cycles |
 | `FAST_REFRESH_INTERVAL` | `2.0` | Minimum seconds between partial refreshes on large jumps |
 | `NORMAL_REFRESH_INTERVAL` | `4.0` | Minimum seconds between partial refreshes on small changes |
+| `PAGE_TIMEOUT_SECONDS` | `60` | Auto-return timeout (seconds) from Pages 2–4 back to Page 1 Dashboard |
 | `FAST_DELTA_W` | `250` | Watt delta threshold triggering the fast refresh interval |
 | `FAST_DELTA_PCT` | `0.20` | Relative power delta (`20%` when delta `>= 50 W`) triggering fast refresh |
 | `FAST_DELTA_SOC` | `1.0` | SoC `%` delta threshold triggering fast refresh |
@@ -190,8 +202,11 @@ CLI flags: `--once` (poll once and exit), `--preview` (skip SPI/GPIO and write P
 | `13007`–`13010` | 4 (or 2) | `int32` (swap) ×2 | `1 W` | `2 s` | Household load power (`CASA`, `13007`–`13008`) and net grid export/import power (`13009`–`13010`, falls back to 2-reg read if unavailable) |
 | `13022` | 1 | `uint16` | `0.1 %` | `2 s` | Battery state of charge (`SOC`) |
 | `5007` | 1 | `int16` | `0.1 °C` | `10 s` | Internal inverter temperature |
-| `5018` | 1 | `uint16` | `0.1 V` | `10 s` | Grid AC voltage (phase A / single-phase) |
-| `5035` | 1 | `uint16` | `0.1 Hz` | `10 s` | Grid AC frequency |
+| `5018` | 1 | `uint16` | `0.1 V` | `10 s` (`2 s` on Page 4) | Grid AC voltage (phase A / single-phase) |
+| `5034` | 1 | `int16` | `0.001` | `10 s` (`2 s` on Page 4) | Grid power factor (`cos φ`) |
+| `5035` | 1 | `uint16` | `0.1 Hz` | `10 s` (`2 s` on Page 4) | Grid AC frequency fallback (when `5241` unavailable) |
+| `5241` | 1 | `uint16` | `0.01 Hz` | `10 s` (`2 s` on Page 4) | High-precision grid AC frequency |
+| `10740`–`10744` *(SBS unit IDs)* | 5 | `uint16`, `int16` ×2, `uint16` ×2 | `0.1 V`, `0.1 A`, `0.1 °C`, `0.1 %`, `1 %` | Startup + 1/10 s RR (`2 s` on Page 3) | Individual `SBS050` battery module voltage, current (`< 0` `IN`, `> 0` `OUT`), temperature, SoC, SoH |
 | `13001` | 1 | `uint16` | `0.1 kWh` | `10 s` | Daily PV generation (`SOLAR` today) |
 | `13002`–`13003` | 2 | `uint32` (swap) | `0.1 kWh` | `10 s` | Cumulative total PV generation |
 | `13019`–`13020` | 2 | `uint16` ×2 | `0.1 V`, `0.1 A` | `10 s` | Battery voltage and current |
