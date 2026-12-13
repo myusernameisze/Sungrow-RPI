@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import struct
@@ -20,11 +21,14 @@ import dashboard  # noqa: E402
 import pne_values  # noqa: E402
 from sungrow_modbus import ModbusError, SolarMetrics, SungrowPoller  # noqa: E402
 from sungrow_pne import (  # noqa: E402
+    PneOverloadNotifier,
     PneProviderRunner,
     SharedModbusPoller,
+    build_overload_notification,
     build_pne_values,
     get_metric_descriptors,
     parse_pne_metrics_filter,
+    send_pne_notification,
 )
 
 
@@ -90,6 +94,8 @@ class PneConfigTests(unittest.TestCase):
             self.assertEqual(cfg.pne_host_name, "Sungrow Inverter RPI")
             self.assertEqual(cfg.pne_response_time, "relaxed")
             self.assertEqual(cfg.pne_metrics, "")
+            self.assertFalse(cfg.pne_alert_enabled)
+            self.assertEqual(cfg.pne_alert_cooldown_seconds, 600.0)
 
         env = {
             "PNE_VALUES_ENABLED": "true",
@@ -107,6 +113,60 @@ class PneConfigTests(unittest.TestCase):
             self.assertEqual(cfg.pne_host_name, "Home Solar Inverter")
             self.assertEqual(cfg.pne_response_time, "fast")
             self.assertEqual(cfg.pne_metrics, "pv_power, Home Load")
+            # Inherits pne_values_enabled when PNE_ALERT_ENABLED is unset
+            self.assertTrue(cfg.pne_alert_enabled)
+            self.assertEqual(cfg.pne_alert_cooldown_seconds, 600.0)
+
+    def test_pne_alert_config_inheritance_overrides_and_validation(self) -> None:
+        # Standalone alert enabled while PNE_VALUES_ENABLED=false
+        env_standalone = {
+            "PNE_VALUES_ENABLED": "false",
+            "PNE_ALERT_ENABLED": "true",
+            "PNE_ALERT_COOLDOWN_SECONDS": "900",
+            "PNE_API_URL": "https://your-pne-project.web.app",
+            "PNE_API_KEY": "pne_replace_with_your_host_api_key",
+        }
+        with mock.patch("dashboard.load_dotenv"), mock.patch.dict(os.environ, env_standalone, clear=True):
+            cfg = dashboard.load_config()
+            self.assertFalse(cfg.pne_values_enabled)
+            self.assertTrue(cfg.pne_alert_enabled)
+            self.assertEqual(cfg.pne_alert_cooldown_seconds, 900.0)
+
+        # Explicitly disabled even when PNE_VALUES_ENABLED=true
+        env_disabled = {
+            "PNE_VALUES_ENABLED": "true",
+            "PNE_ALERT_ENABLED": "false",
+            "PNE_ALERT_COOLDOWN_SECONDS": "-15",
+            "PNE_API_URL": "https://your-pne-project.web.app",
+            "PNE_API_KEY": "pne_replace_with_your_host_api_key",
+        }
+        with mock.patch("dashboard.load_dotenv"), mock.patch.dict(os.environ, env_disabled, clear=True):
+            cfg = dashboard.load_config()
+            self.assertTrue(cfg.pne_values_enabled)
+            self.assertFalse(cfg.pne_alert_enabled)
+            self.assertEqual(cfg.pne_alert_cooldown_seconds, 0.0)
+
+        # Missing URL or key disables alert with warning
+        for missing_env in (
+            {
+                "PNE_VALUES_ENABLED": "false",
+                "PNE_ALERT_ENABLED": "true",
+                "PNE_API_URL": "https://your-pne-project.web.app",
+            },
+            {
+                "PNE_VALUES_ENABLED": "false",
+                "PNE_ALERT_ENABLED": "true",
+                "PNE_API_KEY": "pne_replace_with_your_host_api_key",
+            },
+        ):
+            with (
+                mock.patch("dashboard.load_dotenv"),
+                mock.patch.dict(os.environ, missing_env, clear=True),
+                self.assertLogs("sungrow_rpi", level="WARNING") as logs,
+            ):
+                cfg = dashboard.load_config()
+            self.assertFalse(cfg.pne_alert_enabled)
+            self.assertTrue(any("disabling PNE overload alerts" in msg for msg in logs.output))
 
     def test_missing_url_or_key_disables_pne_with_warning(self) -> None:
         for missing_env in (
@@ -431,6 +491,260 @@ class PneProviderRunnerTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         mock_runner_cls.assert_not_called()
         mock_poller_cls.return_value.close.assert_called_once()
+
+
+class PneOverloadNotificationTests(unittest.TestCase):
+    def test_build_overload_notification_fields_and_length_clamping(self) -> None:
+        metrics = _sample_full_metrics(
+            home_power=6120,
+            solar_power=1800,
+            grid_export_power=-3900,
+            battery_soc=48.0,
+            battery_charging_power=0,
+            battery_discharging_power=420,
+        )
+        payload = build_overload_notification(
+            metrics,
+            max_home_power_w=6600.0,
+            siren_load_pct=0.90,
+        )
+        self.assertEqual(payload["urgency"], "high")
+        self.assertEqual(payload["bodyFormat"], "markdown")
+        self.assertEqual(payload["tag"], "sungrow-casa-overload")
+        self.assertNotIn("to", payload)
+        self.assertLessEqual(len(payload["title"]), 200)
+        self.assertLessEqual(len(payload["plainPreview"]), 220)
+        self.assertIn("6.1 kW", payload["title"])
+        self.assertIn("93%", payload["title"])
+        self.assertIn("6120 W", payload["plainPreview"])
+        self.assertIn("6.6 kW", payload["plainPreview"])
+        self.assertIn("Consumo CASA", payload["body"])
+        self.assertIn("Soglia sirena (90%)", payload["body"])
+        self.assertIn("5940 W", payload["body"])
+        self.assertIn("Fotovoltaico", payload["body"])
+        self.assertIn("Rete", payload["body"])
+        self.assertIn("Batteria", payload["body"])
+
+        # Clamp preview even with extreme numeric strings
+        huge_metrics = _sample_full_metrics(
+            home_power=999999999999999,
+            solar_power=888888888888888,
+            grid_export_power=-777777777777777,
+            battery_soc=100.0,
+            battery_discharging_power=666666666666666,
+        )
+        huge_payload = build_overload_notification(
+            huge_metrics,
+            max_home_power_w=1000000000000000.0,
+            siren_load_pct=0.90,
+        )
+        self.assertLessEqual(len(huge_payload["plainPreview"]), 220)
+        self.assertLessEqual(len(huge_payload["title"]), 200)
+
+    def test_send_pne_notification_protocol_and_error_redaction(self) -> None:
+        secret = "pne_secret_test_key_12345"
+        captured: dict[str, object] = {}
+
+        class FakeResp:
+            def __init__(self, status: int, body: str) -> None:
+                self.status = status
+                self._raw = body.encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+        class FakeConn:
+            def __init__(self, host: str, port: int | None, timeout: float = 15.0) -> None:
+                captured["host"] = host
+                captured["port"] = port
+                captured["timeout"] = timeout
+
+            def request(self, method: str, path: str, body: bytes, headers: dict[str, str]) -> None:
+                captured["method"] = method
+                captured["path"] = path
+                captured["body"] = body
+                captured["headers"] = headers
+
+            def getresponse(self) -> FakeResp:
+                return FakeResp(201, '{"id": "notif_123"}')
+
+            def close(self) -> None:
+                captured["closed"] = True
+
+        with mock.patch("sungrow_pne.http.client.HTTPSConnection", FakeConn):
+            res = send_pne_notification(
+                "https://your-pne-project.web.app",
+                secret,
+                title="Sovraccarico CASA: 6.1 kW (93%)",
+                body="| **Consumo CASA** | **6120 W** |",
+                plain_preview="Consumo CASA a 6120 W (93% di 6.6 kW).",
+                urgency="high",
+                body_format="markdown",
+                tag="sungrow-casa-overload",
+            )
+
+        self.assertEqual(res, {"id": "notif_123"})
+        self.assertEqual(captured["host"], "your-pne-project.web.app")
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["path"], "/api/v1/notify")
+        self.assertTrue(captured["closed"])
+
+        headers = captured["headers"]
+        assert isinstance(headers, dict)
+        self.assertEqual(headers["Authorization"], f"Bearer {secret}")
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        self.assertEqual(headers["Accept"], "application/json")
+        body_bytes = captured["body"]
+        assert isinstance(body_bytes, bytes)
+        self.assertEqual(headers["Content-Length"], str(len(body_bytes)))
+
+        decoded = json.loads(body_bytes.decode("utf-8"))
+        self.assertEqual(decoded["title"], "Sovraccarico CASA: 6.1 kW (93%)")
+        self.assertEqual(decoded["urgency"], "high")
+        self.assertEqual(decoded["bodyFormat"], "markdown")
+        self.assertEqual(decoded["tag"], "sungrow-casa-overload")
+        self.assertNotIn("to", decoded)
+
+        # Non-2xx error (401 / 500) must raise PneValuesError and redact api_key
+        for status_code in (401, 500):
+            class FailingConn(FakeConn):
+                def getresponse(self) -> FakeResp:
+                    return FakeResp(status_code, f"Unauthorized token {secret}")
+
+            with (
+                mock.patch("sungrow_pne.http.client.HTTPSConnection", FailingConn),
+                self.assertRaises(pne_values.PneValuesError) as ctx,
+            ):
+                send_pne_notification(
+                    "https://your-pne-project.web.app",
+                    secret,
+                    title="Test",
+                    body="Body",
+                )
+            msg = str(ctx.exception)
+            self.assertIn(f"HTTP {status_code}", msg)
+            self.assertIn("[REDACTED]", msg)
+            self.assertNotIn(secret, msg)
+
+    def test_notifier_ten_minute_rate_limit_and_retry_backoff(self) -> None:
+        secret = "pne_secret_test_key_12345"
+        now = 1000.0
+        sent_calls: list[dict[str, object]] = []
+        done_event = threading.Event()
+
+        def fake_send(**kwargs: object) -> dict[str, object]:
+            sent_calls.append(kwargs)
+            done_event.set()
+            return {"id": f"n_{len(sent_calls)}"}
+
+        notifier = PneOverloadNotifier(
+            api_url="https://your-pne-project.web.app",
+            api_key=secret,
+            cooldown_seconds=600.0,
+            max_home_power_w=6600.0,
+            siren_load_pct=0.90,
+            retry_backoff_seconds=30.0,
+            send_fn=fake_send,
+            clock=lambda: now,
+        )
+        overload = _sample_full_metrics(home_power=6050)
+
+        # 1. First >= 90% event sends immediately
+        with self.assertLogs("sungrow_rpi.pne", level="INFO"):
+            self.assertTrue(notifier.maybe_notify(overload))
+            self.assertTrue(done_event.wait(timeout=2.0))
+        notifier.close(timeout=2.0)
+        self.assertEqual(len(sent_calls), 1)
+
+        # 2. Repeated >= 90% ticks at +2s, +60s, and after dipping <90% and spiking back at +300s send 0 duplicates
+        for delta in (2.0, 60.0, 300.0):
+            now = 1000.0 + delta
+            self.assertFalse(notifier.maybe_notify(overload))
+        self.assertEqual(len(sent_calls), 1)
+
+        # 3. At +601s (> 10 min), a new >= 90% event sends a second notification
+        done_event.clear()
+        now = 1601.0
+        with self.assertLogs("sungrow_rpi.pne", level="INFO"):
+            self.assertTrue(notifier.maybe_notify(overload))
+            self.assertTrue(done_event.wait(timeout=2.0))
+        notifier.close(timeout=2.0)
+        self.assertEqual(len(sent_calls), 2)
+
+        # 4. Transient failure applies 30s retry backoff, redacts api_key, never raises
+        fail_now = 2000.0
+        attempt = 0
+        fail_done = threading.Event()
+
+        def flaky_send(**kwargs: object) -> dict[str, object]:
+            nonlocal attempt
+            attempt += 1
+            try:
+                if attempt == 1:
+                    raise pne_values.PneValuesError(f"Network error with {secret}")
+                sent_calls.append(kwargs)
+                return {"id": "recovered"}
+            finally:
+                fail_done.set()
+
+        flaky_notifier = PneOverloadNotifier(
+            api_url="https://your-pne-project.web.app",
+            api_key=secret,
+            cooldown_seconds=600.0,
+            retry_backoff_seconds=30.0,
+            send_fn=flaky_send,
+            clock=lambda: fail_now,
+        )
+        with self.assertLogs("sungrow_rpi.pne", level="WARNING") as warn_logs:
+            self.assertTrue(flaky_notifier.maybe_notify(overload))
+            self.assertTrue(fail_done.wait(timeout=2.0))
+            flaky_notifier.close(timeout=2.0)
+
+        self.assertTrue(any("[REDACTED]" in line for line in warn_logs.output))
+        self.assertFalse(any(secret in line for line in warn_logs.output))
+
+        # Within 30s backoff: suppressed
+        fail_now = 2010.0
+        self.assertFalse(flaky_notifier.maybe_notify(overload))
+
+        # After 30s backoff: retry succeeds
+        fail_done.clear()
+        fail_now = 2031.0
+        with self.assertLogs("sungrow_rpi.pne", level="INFO"):
+            self.assertTrue(flaky_notifier.maybe_notify(overload))
+            self.assertTrue(fail_done.wait(timeout=2.0))
+        flaky_notifier.close(timeout=2.0)
+        self.assertEqual(len(sent_calls), 3)
+
+    def test_run_loop_triggers_notifier_only_at_siren_threshold(self) -> None:
+        for home_w, expect_calls in ((5940, 1), (5200, 0), (2000, 0)):
+            cfg = dashboard.DashboardConfig(
+                host="192.0.2.10",
+                preview_only=True,
+                save_output_png=False,
+                max_home_power_w=6600.0,
+                fullscreen_load_pct=0.75,
+                siren_load_pct=0.90,
+                pne_values_enabled=False,
+                pne_alert_enabled=True,
+                pne_api_url="https://your-pne-project.web.app",
+                pne_api_key="pne_replace_with_your_host_api_key",
+                pne_alert_cooldown_seconds=600.0,
+            )
+            with (
+                mock.patch("dashboard.SungrowPoller") as mock_poller_cls,
+                mock.patch("dashboard.PneOverloadNotifier") as mock_notifier_cls,
+            ):
+                mock_poller_cls.return_value.poll.return_value = _sample_full_metrics(home_power=home_w)
+                rc = dashboard.run_loop(cfg, once=True)
+
+            self.assertEqual(rc, 0)
+            mock_notifier_cls.assert_called_once()
+            self.assertEqual(
+                mock_notifier_cls.return_value.maybe_notify.call_count,
+                expect_calls,
+            )
+            mock_notifier_cls.return_value.close.assert_called_once()
 
 
 if __name__ == "__main__":

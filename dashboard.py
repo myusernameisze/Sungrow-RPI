@@ -19,7 +19,12 @@ from PIL import Image, ImageDraw, ImageFont
 
 from pne_values import RESPONSE_TIME_INTERVALS
 from sungrow_modbus import BatteryPackMetrics, SolarMetrics, SungrowPoller
-from sungrow_pne import PneProviderRunner, SharedModbusPoller, parse_pne_metrics_filter
+from sungrow_pne import (
+    PneOverloadNotifier,
+    PneProviderRunner,
+    SharedModbusPoller,
+    parse_pne_metrics_filter,
+)
 from waveshare_epd import epdconfig
 from waveshare_epd.epdconfig import HatButtons
 
@@ -91,6 +96,8 @@ class DashboardConfig:
     pne_host_name: str = "Sungrow Inverter RPI"
     pne_response_time: str = "relaxed"
     pne_metrics: str = ""
+    pne_alert_enabled: bool = False
+    pne_alert_cooldown_seconds: float = 600.0
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -171,6 +178,22 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         )
         pne_values_enabled = False
 
+    raw_alert_env = os.environ.get("PNE_ALERT_ENABLED")
+    if raw_alert_env is None or not raw_alert_env.strip():
+        pne_alert_enabled = pne_values_enabled
+    else:
+        pne_alert_enabled = _parse_bool(raw_alert_env, False)
+
+    pne_alert_cooldown_seconds = max(
+        0.0,
+        float(os.environ.get("PNE_ALERT_COOLDOWN_SECONDS", "600") or "600"),
+    )
+    if pne_alert_enabled and (not pne_api_url or not pne_api_key):
+        logger.warning(
+            "PNE_ALERT_ENABLED is true but PNE_API_URL or PNE_API_KEY is missing; disabling PNE overload alerts"
+        )
+        pne_alert_enabled = False
+
     max_home_power_w = float(os.environ.get("MAX_HOME_POWER_W", "6600") or "6600")
     fullscreen_load_pct = _normalize_load_pct(
         float(os.environ.get("FULLSCREEN_LOAD_PCT", "75") or "75")
@@ -215,6 +238,8 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         pne_host_name=pne_host_name,
         pne_response_time=pne_response_time,
         pne_metrics=pne_metrics,
+        pne_alert_enabled=pne_alert_enabled,
+        pne_alert_cooldown_seconds=pne_alert_cooldown_seconds,
     )
 
 
@@ -1273,6 +1298,7 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
     wake_event = threading.Event()
     button_queue: queue.SimpleQueue[int] = queue.SimpleQueue()
     pne_runner: PneProviderRunner | None = None
+    alert_notifier: PneOverloadNotifier | None = None
 
     def _handle_sig(_signum: int, _frame: object) -> None:
         stop_event.set()
@@ -1423,6 +1449,14 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
             last_refresh_started_at = now_ts
 
     try:
+        if cfg.pne_alert_enabled:
+            alert_notifier = PneOverloadNotifier(
+                api_url=cfg.pne_api_url,
+                api_key=cfg.pne_api_key,
+                cooldown_seconds=cfg.pne_alert_cooldown_seconds,
+                max_home_power_w=cfg.max_home_power_w,
+                siren_load_pct=cfg.siren_load_pct,
+            )
         if cfg.pne_values_enabled and not once:
             pne_runner = PneProviderRunner(
                 host_name=cfg.pne_host_name,
@@ -1519,6 +1553,8 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
 
                     candidate = build_tiles(metrics)
                     alert_mode = classify_load_alert(metrics.home_power, cfg)
+                    if alert_notifier is not None and alert_mode == "siren":
+                        alert_notifier.maybe_notify(metrics)
 
                     show_alert = False
                     if alert_mode == "normal":
@@ -1647,6 +1683,8 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
         buttons.close()
         if pne_runner is not None:
             pne_runner.stop()
+        if alert_notifier is not None:
+            alert_notifier.close()
         shared_poller.close()
         display.close()
 

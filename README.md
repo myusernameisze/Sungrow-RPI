@@ -53,7 +53,7 @@ The four active-low tactile side buttons on the Waveshare 2.7" e-Paper HAT V2 sw
 
 - **Threshold-based alert modes**: Evaluated against `MAX_HOME_POWER_W` (`6600 W` default; `<= 0` disables alert modes):
   - **`>= FULLSCREEN_LOAD_PCT` (`75%`, `4.95 kW` default)**: Switches to a giant full-screen household power readout (value and unit only) updated via glyph-level partial refreshes.
-  - **`>= SIREN_LOAD_PCT` (`90%`, `5.94 kW` default)**: Enters an inverted black/white siren mode that flips screen polarity on every **2 s** poll tick.
+  - **`>= SIREN_LOAD_PCT` (`90%`, `5.94 kW` default)**: Enters an inverted black/white siren mode that flips screen polarity on every **2 s** poll tick. When `PNE_ALERT_ENABLED` is enabled (or inherited from `PNE_VALUES_ENABLED=true`), it also dispatches a high-urgency push notification to your phone via `POST <PNE_API_URL>/api/v1/notify` on a non-blocking background thread, rate-limited to at most once every `PNE_ALERT_COOLDOWN_SECONDS` (`600 s` / 10 minutes), even if the e-Paper alert is temporarily snoozed by a button press.
 - **Temporary button inspection override**: While an alert is active, pressing any button (`KEY1`–`KEY4`) grants a temporary `PAGE_TIMEOUT_SECONDS` (`60 s`) inspection window for that page. Escalating from `>= 75%` into `>= 90%` siren immediately re-triggers the alert, and once the timeout expires the alert resumes automatically if load remains `>= 75%`.
 - **Automatic recovery**: Stepping back below `90%` returns to normal-polarity full-screen mode; dropping below `75%` restores the active dashboard page with a full anti-ghosting refresh.
 
@@ -65,6 +65,7 @@ The four active-low tactile side buttons on the Waveshare 2.7" e-Paper HAT V2 sw
 - **Local-RAM delta sync**: The first request pushes a full `PUT` snapshot; subsequent requests diff against local RAM and push only changed metrics via `PATCH`, keeping Firebase bandwidth minimal.
 - **Thread-safe shared Modbus snapshot**: `SharedModbusPoller` serializes all `SungrowPoller` access with a mutex so the WiNet-S dongle never receives concurrent TCP connections on port `502`. On-demand requests reuse the latest cached `SolarMetrics` snapshot if fresh (`<= max(POLL_INTERVAL * 2.5, 5.0)s`), or poll Modbus under lock if stale. When the inverter is unreachable, it returns `Inverter Status = Offline` rather than stale numeric readings.
 - **Resilient background supervision**: `PneProviderRunner` runs in a daemon thread with capped exponential backoff (`2s`–`60s`) and automatically redacts `PNE_API_KEY` from logs. If `PNE_VALUES_ENABLED=false` or credentials are omitted, the e-Paper dashboard runs completely standalone.
+- **Automatic `>= 90%` overload push alerts (`PNE_ALERT_ENABLED`)**: Whenever household load (`CASA`) reaches `SIREN_LOAD_PCT` (`90%`), `PneOverloadNotifier` sends a high-urgency Markdown notification via `POST <PNE_API_URL>/api/v1/notify` (automatically routed to the Google OAuth owner of `PNE_API_KEY`, omitting `"to"`). Delivery runs asynchronously on a daemon thread so slow or offline networks never block the 2-second Modbus/e-Paper loop, and enforces a strict `PNE_ALERT_COOLDOWN_SECONDS` (`600 s` = 10 minutes) rate limit across repeated spikes or brief dips (with a `30 s` retry backoff on transient errors). When `PNE_ALERT_ENABLED` is unset, it inherits `PNE_VALUES_ENABLED`.
 
 ### Configuring PNE Values
 
@@ -79,6 +80,9 @@ The four active-low tactile side buttons on the Waveshare 2.7" e-Paper HAT V2 sw
    PNE_RESPONSE_TIME=relaxed
    # Optional: comma-separated metric slugs or display names (empty = all 28 metrics)
    PNE_METRICS=
+   # Optional: automatic >= 90% CASA overload push alerts (unset inherits PNE_VALUES_ENABLED)
+   PNE_ALERT_ENABLED=true
+   PNE_ALERT_COOLDOWN_SECONDS=600
    ```
    - `PNE_RESPONSE_TIME` controls the minimum cooldown between on-demand pushes: `fast` (`1 s`), `relaxed` (`3 s`, default), or `slow` (`5 s`).
    - `PNE_METRICS` (optional) filters exposed metrics by slug or display name—for example `PNE_METRICS=inverter_status,pv_power,home_load,battery_soc,grid_import_power,grid_export_power`. Available slugs: `inverter_status`, `pv_power`, `home_load`, `battery_soc`, `battery_state`, `battery_charging_power`, `battery_discharging_power`, `grid_state`, `grid_import_power`, `grid_export_power`, `daily_pv_yield`, `daily_home_consumption`, `daily_grid_import`, `daily_grid_export`, `daily_battery_charge`, `daily_battery_discharge`, `total_pv_yield`, `grid_voltage`, `grid_frequency`, `mppt1_voltage`, `mppt1_current`, `mppt2_voltage`, `mppt2_current`, `battery_voltage`, `battery_current`, `battery_soh`, `battery_temperature`, `inverter_temperature`.
@@ -206,6 +210,8 @@ CLI flags: `--once` (poll once and exit), `--preview` (skip SPI/GPIO and write P
 | `PNE_HOST_NAME` | `Sungrow Inverter RPI` | Display name registered in PNE `hostsIndex` |
 | `PNE_RESPONSE_TIME` | `relaxed` | Cooldown tier (`fast` = 1 s, `relaxed` = 3 s, `slow` = 5 s) |
 | `PNE_METRICS` | *(empty / all)* | Optional comma-separated list of metric slugs or display names to expose |
+| `PNE_ALERT_ENABLED` | *(inherits `PNE_VALUES_ENABLED`)* | Enable automatic `>= SIREN_LOAD_PCT` overload push alerts via `POST /api/v1/notify` (`false` in `.env.example`) |
+| `PNE_ALERT_COOLDOWN_SECONDS` | `600` | Minimum seconds between `>= 90%` overload push alerts (`600` = 10 minutes) |
 
 ## Modbus Register Map
 

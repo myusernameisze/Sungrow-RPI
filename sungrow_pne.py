@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import http.client
+import json
 import logging
 import threading
 import time
 from typing import Any, Callable
+import urllib.parse
 
 from pne_values import (
     PneHostProvider,
+    PneValuesError,
     RESPONSE_TIME_INTERVALS,
     make_number,
     make_string,
@@ -20,6 +24,11 @@ from sungrow_modbus import SolarMetrics, SungrowPoller
 logger = logging.getLogger("sungrow_rpi.pne")
 
 _RETRY_BACKOFF_SECONDS = (2.0, 5.0, 15.0, 30.0, 60.0)
+OVERLOAD_NOTIFICATION_TAG = "sungrow-casa-overload"
+_MAX_TITLE_CHARS = 200
+_MAX_PREVIEW_CHARS = 220
+_MAX_TAG_CHARS = 64
+_NOTIFY_TIMEOUT_SECONDS = 15.0
 
 
 @dataclass(frozen=True)
@@ -456,3 +465,319 @@ class PneProviderRunner:
         self.stop_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
+
+
+def _format_power_value(val: float | int | None) -> tuple[str, str]:
+    """Format a power reading in W or kW for notification titles."""
+    if val is None:
+        return ("--", "")
+    v = float(val)
+    if abs(v) < 1000.0:
+        return (f"{int(round(v))}", "W")
+    kw = v / 1000.0
+    if abs(kw) >= 100.0:
+        return (f"{kw:.0f}", "kW")
+    return (f"{kw:.1f}", "kW")
+
+
+def _clamp_text(text: str, limit: int) -> str:
+    """Clamp text to at most limit characters, adding an ellipsis when truncated."""
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3] + "..."
+
+
+def _format_battery_summary(metrics: SolarMetrics) -> tuple[str | None, str | None]:
+    """Return (preview_fragment, markdown_value) for available battery readings."""
+    soc = metrics.battery_soc
+    chg = metrics.battery_charging_power
+    dis = metrics.battery_discharging_power
+
+    if soc is None and chg is None and dis is None:
+        return None, None
+
+    soc_part = f"{int(round(float(soc)))}%" if soc is not None else None
+    power_preview = None
+    power_md = None
+    if chg is not None and chg > 0:
+        w = int(round(float(chg)))
+        power_preview = f"+{w} W"
+        power_md = f"carica {w} W"
+    elif dis is not None and dis > 0:
+        w = int(round(float(dis)))
+        power_preview = f"-{w} W"
+        power_md = f"scarica {w} W"
+    elif chg is not None or dis is not None:
+        power_md = "inattiva"
+
+    preview_parts = [p for p in (soc_part, power_preview) if p]
+    preview = f"Batt {' '.join(preview_parts)}" if preview_parts else None
+    if soc_part and power_md:
+        md = f"{soc_part} ({power_md})"
+    else:
+        md = soc_part or power_md
+    return preview, md
+
+
+def build_overload_notification(
+    metrics: SolarMetrics,
+    *,
+    max_home_power_w: float,
+    siren_load_pct: float,
+) -> dict[str, str]:
+    """Build a PersonalNotificationEngine JSON payload for a CASA >= siren overload."""
+    siren_ratio = siren_load_pct / 100.0 if siren_load_pct > 1.0 else siren_load_pct
+    siren_pct_int = int(round(siren_ratio * 100.0))
+    siren_w = int(round(float(max_home_power_w) * siren_ratio)) if max_home_power_w > 0 else 0
+
+    home_val = metrics.home_power
+    val_str, unit_str = _format_power_value(home_val)
+    if home_val is not None:
+        home_w = int(round(float(home_val)))
+        pct_int = int(round((float(home_val) / float(max_home_power_w)) * 100.0)) if max_home_power_w > 0 else 0
+        title = f"Sovraccarico CASA: {val_str} {unit_str} ({pct_int}%)"
+        max_kw_str = f"{max_home_power_w / 1000.0:.2f}".rstrip("0").rstrip(".")
+        if max_home_power_w > 0:
+            preview_base = f"Consumo CASA a {home_w} W ({pct_int}% di {max_kw_str} kW)."
+        else:
+            preview_base = f"Consumo CASA a {home_w} W."
+        casa_md = (
+            f"**{home_w} W** ({pct_int}% di {int(round(max_home_power_w))} W)"
+            if max_home_power_w > 0
+            else f"**{home_w} W**"
+        )
+    else:
+        pct_int = 0
+        title = "Sovraccarico CASA"
+        preview_base = "Consumo CASA oltre la soglia di sovraccarico."
+        casa_md = "--"
+
+    preview_extras: list[str] = []
+    rows: list[tuple[str, str]] = [
+        ("Consumo CASA", casa_md),
+        (f"Soglia sirena ({siren_pct_int}%)", f"{siren_w} W"),
+    ]
+
+    if metrics.solar_power is not None:
+        solar_w = int(round(float(metrics.solar_power)))
+        preview_extras.append(f"FV {solar_w} W")
+        rows.append(("Fotovoltaico", f"{solar_w} W"))
+
+    if metrics.grid_export_power is not None:
+        grid_w = int(round(float(metrics.grid_export_power)))
+        if grid_w < 0:
+            imp_w = abs(grid_w)
+            preview_extras.append(f"Rete {imp_w} W imp")
+            rows.append(("Rete", f"{imp_w} W (importazione)"))
+        elif grid_w > 0:
+            preview_extras.append(f"Rete {grid_w} W esp")
+            rows.append(("Rete", f"{grid_w} W (esportazione)"))
+        else:
+            preview_extras.append("Rete 0 W")
+            rows.append(("Rete", "0 W (inattiva)"))
+
+    batt_preview, batt_md = _format_battery_summary(metrics)
+    if batt_preview:
+        preview_extras.append(batt_preview)
+    if batt_md:
+        rows.append(("Batteria", batt_md))
+
+    plain_preview = f"{preview_base} {', '.join(preview_extras)}" if preview_extras else preview_base
+    table_lines = ["| Parametro | Valore |", "| :--- | :--- |"]
+    table_lines.extend(f"| **{label}** | {val} |" for label, val in rows)
+
+    return {
+        "title": _clamp_text(title, _MAX_TITLE_CHARS),
+        "urgency": "high",
+        "plainPreview": _clamp_text(plain_preview, _MAX_PREVIEW_CHARS),
+        "body": "\n".join(table_lines),
+        "bodyFormat": "markdown",
+        "tag": OVERLOAD_NOTIFICATION_TAG[:_MAX_TAG_CHARS],
+    }
+
+
+def send_pne_notification(
+    api_url: str,
+    api_key: str,
+    *,
+    title: str,
+    body: str,
+    plain_preview: str | None = None,
+    urgency: str = "high",
+    body_format: str = "markdown",
+    tag: str | None = None,
+    timeout: float = _NOTIFY_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Send a push notification via POST <PNE_API_URL>/api/v1/notify using Python stdlib."""
+    clean_url = api_url.strip().rstrip("/")
+    clean_key = api_key.strip()
+    if not clean_url:
+        raise PneValuesError("PNE_API_URL is required for PNE notifications.")
+    if not clean_key:
+        raise PneValuesError("PNE_API_KEY is required for PNE notifications.")
+
+    parsed = urllib.parse.urlsplit(clean_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise PneValuesError("PNE_API_URL must be a valid http:// or https:// URL.")
+
+    clean_title = title.strip()
+    if not clean_title:
+        raise PneValuesError("Notification title must not be empty.")
+
+    fields: dict[str, Any] = {
+        "title": _clamp_text(clean_title, _MAX_TITLE_CHARS),
+        "urgency": urgency,
+        "body": body,
+        "bodyFormat": body_format,
+    }
+    if plain_preview is not None:
+        fields["plainPreview"] = _clamp_text(plain_preview, _MAX_PREVIEW_CHARS)
+    if tag is not None:
+        fields["tag"] = tag[:_MAX_TAG_CHARS]
+
+    payload = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {clean_key}",
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": str(len(payload)),
+        "Accept": "application/json",
+    }
+    endpoint_path = f"{parsed.path.rstrip('/')}/api/v1/notify"
+    conn_cls = (
+        http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    )
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
+    try:
+        conn.request("POST", endpoint_path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        resp_body = resp.read().decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException, TimeoutError) as exc:
+        safe_err = redact_secret(str(exc), clean_key)
+        raise PneValuesError(f"PNE notify request failed: {safe_err}") from exc
+    finally:
+        conn.close()
+
+    if resp.status not in (200, 201):
+        safe_body = redact_secret(resp_body.strip(), clean_key)
+        raise PneValuesError(
+            f"PNE notify failed with HTTP {resp.status}: {safe_body or '(empty response)'}"
+        )
+
+    if not resp_body.strip():
+        return {"status": resp.status}
+    try:
+        decoded = json.loads(resp_body)
+    except json.JSONDecodeError:
+        return {"status": resp.status, "raw": resp_body}
+    if isinstance(decoded, dict):
+        return decoded
+    return {"status": resp.status, "data": decoded}
+
+
+class PneOverloadNotifier:
+    """Thread-safe, rate-limited async PNE push notifier for household load overloads."""
+
+    def __init__(
+        self,
+        api_url: str,
+        api_key: str,
+        *,
+        cooldown_seconds: float = 600.0,
+        max_home_power_w: float = 6600.0,
+        siren_load_pct: float = 0.90,
+        retry_backoff_seconds: float = 30.0,
+        send_fn: Callable[..., Any] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.api_url = api_url
+        self.api_key = api_key
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self.max_home_power_w = float(max_home_power_w)
+        self.siren_load_pct = float(siren_load_pct)
+        self.retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
+        self._send_fn = send_fn
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._last_sent_at: float | None = None
+        self._last_failed_at: float | None = None
+        self._in_flight = False
+        self._thread: threading.Thread | None = None
+
+    def maybe_notify(self, metrics: SolarMetrics) -> bool:
+        """Dispatch an async overload notification if cooldown and retry backoff allow."""
+        with self._lock:
+            if self._in_flight:
+                return False
+            now = self._clock()
+            if self._last_sent_at is not None and (now - self._last_sent_at) < self.cooldown_seconds:
+                return False
+            if (
+                self._last_failed_at is not None
+                and (now - self._last_failed_at) < self.retry_backoff_seconds
+            ):
+                return False
+            self._in_flight = True
+
+        try:
+            notification = build_overload_notification(
+                metrics,
+                max_home_power_w=self.max_home_power_w,
+                siren_load_pct=self.siren_load_pct,
+            )
+            thread = threading.Thread(
+                target=self._send_worker,
+                args=(notification,),
+                daemon=True,
+                name="sungrow-pne-alert",
+            )
+            with self._lock:
+                self._thread = thread
+            thread.start()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            safe_msg = redact_secret(str(exc), self.api_key)
+            logger.warning("PNE overload alert dispatch failed: %s", safe_msg)
+            with self._lock:
+                self._last_failed_at = self._clock()
+                self._in_flight = False
+            return False
+
+    def _send_worker(self, notification: dict[str, str]) -> None:
+        try:
+            sender = self._send_fn or send_pne_notification
+            sender(
+                api_url=self.api_url,
+                api_key=self.api_key,
+                title=notification["title"],
+                body=notification["body"],
+                plain_preview=notification["plainPreview"],
+                urgency=notification["urgency"],
+                body_format=notification["bodyFormat"],
+                tag=notification["tag"],
+            )
+        except Exception as exc:  # noqa: BLE001
+            safe_msg = redact_secret(str(exc), self.api_key)
+            logger.warning("PNE overload alert delivery failed: %s", safe_msg)
+            with self._lock:
+                self._last_failed_at = self._clock()
+                self._in_flight = False
+        else:
+            sent_at = self._clock()
+            with self._lock:
+                self._last_sent_at = sent_at
+                self._last_failed_at = None
+                self._in_flight = False
+            logger.info(
+                "PNE overload alert sent (%s; cooldown %.0fs)",
+                notification["title"],
+                self.cooldown_seconds,
+            )
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Wait briefly for any in-flight alert thread to finish."""
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
