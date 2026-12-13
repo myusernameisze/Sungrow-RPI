@@ -802,5 +802,277 @@ class SSD1680GDEY027T91StateMachineTests(unittest.TestCase):
             self.assertEqual(bytes(mock_cfg.ram_26), expected3)
 
 
+class LoadAlertTests(unittest.TestCase):
+    def _metrics(self, home: int | float | None) -> SolarMetrics:
+        return SolarMetrics(0.0, home, 2000, 0, 0, 60.0, 5.0, 8.0, 1.0, 2.0)
+
+    def test_classify_load_alert_boundaries_and_config_parsing(self) -> None:
+        cfg = dashboard.DashboardConfig()
+        self.assertEqual(dashboard.classify_load_alert(None, cfg), "normal")
+        self.assertEqual(dashboard.classify_load_alert(4949, cfg), "normal")
+        self.assertEqual(dashboard.classify_load_alert(4950, cfg), "fullscreen")
+        self.assertEqual(dashboard.classify_load_alert(5939, cfg), "fullscreen")
+        self.assertEqual(dashboard.classify_load_alert(5940, cfg), "siren")
+
+        disabled_cfg = dashboard.DashboardConfig(max_home_power_w=0)
+        self.assertEqual(dashboard.classify_load_alert(7000, disabled_cfg), "normal")
+
+        with mock.patch.dict(
+            os.environ,
+            {"MAX_HOME_POWER_W": "6000", "FULLSCREEN_LOAD_PCT": "75", "SIREN_LOAD_PCT": "0.9"},
+            clear=False,
+        ):
+            cfg_pct = dashboard.load_config()
+            self.assertAlmostEqual(cfg_pct.fullscreen_load_pct, 0.75)
+            self.assertAlmostEqual(cfg_pct.siren_load_pct, 0.90)
+            self.assertEqual(dashboard.classify_load_alert(4499, cfg_pct), "normal")
+            self.assertEqual(dashboard.classify_load_alert(4500, cfg_pct), "fullscreen")
+            self.assertEqual(dashboard.classify_load_alert(5400, cfg_pct), "siren")
+
+        with mock.patch.dict(
+            os.environ,
+            {"MAX_HOME_POWER_W": "6600", "FULLSCREEN_LOAD_PCT": "0.80", "SIREN_LOAD_PCT": "70"},
+            clear=False,
+        ):
+            with self.assertLogs("sungrow_rpi", level="WARNING") as logs:
+                cfg_clamped = dashboard.load_config()
+            self.assertAlmostEqual(cfg_clamped.fullscreen_load_pct, 0.80)
+            self.assertAlmostEqual(cfg_clamped.siren_load_pct, 0.80)
+            self.assertTrue(any("clamping siren threshold" in line for line in logs.output))
+
+    def test_render_fullscreen_power_symmetry_and_no_borders(self) -> None:
+        img_norm = dashboard.render_fullscreen_power(5200, inverted=False)
+        img_inv = dashboard.render_fullscreen_power(5200, inverted=True)
+
+        self.assertEqual(img_norm.size, (dashboard.WIDTH, dashboard.HEIGHT))
+        self.assertEqual(img_norm.mode, "1")
+        self.assertEqual(img_inv.size, (dashboard.WIDTH, dashboard.HEIGHT))
+        self.assertEqual(img_inv.mode, "1")
+
+        px_n = img_norm.load()
+        px_i = img_inv.load()
+
+        # Mostly white when normal, mostly black when inverted, exact pixel symmetry
+        white_norm = sum(
+            1
+            for x in range(dashboard.WIDTH)
+            for y in range(dashboard.HEIGHT)
+            if px_n[x, y] != 0
+        )
+        black_inv = sum(
+            1
+            for x in range(dashboard.WIDTH)
+            for y in range(dashboard.HEIGHT)
+            if px_i[x, y] == 0
+        )
+        total = dashboard.WIDTH * dashboard.HEIGHT
+        self.assertGreater(white_norm, total // 2)
+        self.assertEqual(white_norm, black_inv)
+
+        for x in range(dashboard.WIDTH):
+            for y in range(dashboard.HEIGHT):
+                self.assertNotEqual(px_n[x, y], px_i[x, y])
+
+        # No tile border lines on outer edges or internal grid boundaries
+        self.assertTrue(all(px_n[x, 0] != 0 for x in range(dashboard.WIDTH)))
+        self.assertTrue(all(px_n[x, dashboard.HEIGHT - 1] != 0 for x in range(dashboard.WIDTH)))
+        self.assertTrue(all(px_n[0, y] != 0 for y in range(dashboard.HEIGHT)))
+        self.assertTrue(all(px_n[dashboard.WIDTH - 1, y] != 0 for y in range(dashboard.HEIGHT)))
+        self.assertFalse(all(px_n[x, dashboard.CELL_H] == 0 for x in range(dashboard.WIDTH)))
+        self.assertFalse(all(px_n[dashboard.CELL_W, y] == 0 for y in range(dashboard.HEIGHT)))
+
+    def test_fullscreen_preclear_preserves_unchanged_prefix_and_unit(self) -> None:
+        epd_ref = EPD()
+        mock_cfg = _MockSSD1680Config(ping_pong=True)
+        cfg = dashboard.DashboardConfig(preview_only=False, save_output_png=False)
+        with mock.patch("waveshare_epd.epd2in7_V2.epdconfig", mock_cfg):
+            disp = dashboard.EpaperDisplay(cfg)
+            self.assertEqual(disp.show_fullscreen_power(5000, inverted=False, force_base=True), "full")
+            old_canvas = disp.canvas.copy()
+            old_px = old_canvas.load()
+            acts_before = len(mock_cfg.activations)
+            mode = disp.show_fullscreen_power(5200, inverted=False, force_base=False)
+            self.assertEqual(mode, "partial-clean")
+            acts = mock_cfg.activations[acts_before:]
+            self.assertEqual(len(acts), 2)
+            pass1, pass2 = acts
+
+            # Leading "5." and unit "kW" remain 0 V (old_ref == new_24 == 0) in Pass 1 and Pass 2
+            val_runs = _find_ink_runs_x(old_canvas, 1, dashboard.WIDTH - 2, 0, 118)
+            self.assertEqual(len(val_runs), 3)  # '5', '.', '0'
+            for rx0, rx1 in val_runs[:2]:
+                for lx in range(rx0, rx1 + 1):
+                    for ly in range(0, 119):
+                        if old_px[lx, ly] == 0:
+                            self.assertEqual(_ram_bit(pass1["old_ref"], lx, ly), 0)
+                            self.assertEqual(_ram_bit(pass1["new_24"], lx, ly), 0)
+                            self.assertEqual(_ram_bit(pass2["old_ref"], lx, ly), 0)
+                            self.assertEqual(_ram_bit(pass2["new_24"], lx, ly), 0)
+            for lx in range(1, dashboard.WIDTH - 1):
+                for ly in range(120, dashboard.HEIGHT):
+                    if old_px[lx, ly] == 0:
+                        self.assertEqual(_ram_bit(pass1["old_ref"], lx, ly), 0)
+                        self.assertEqual(_ram_bit(pass1["new_24"], lx, ly), 0)
+                        self.assertEqual(_ram_bit(pass2["old_ref"], lx, ly), 0)
+                        self.assertEqual(_ram_bit(pass2["new_24"], lx, ly), 0)
+
+            expected = bytes(epd_ref.getbuffer(dashboard.render_fullscreen_power(5200, inverted=False)))
+            self.assertEqual(bytes(mock_cfg.ram_26), expected)
+
+    def test_end_to_end_load_alert_transitions_and_once_mode(self) -> None:
+        epd_ref = EPD()
+        mock_cfg = _MockSSD1680Config(ping_pong=True)
+        cfg = dashboard.DashboardConfig(
+            host="192.0.2.10",
+            preview_only=False,
+            save_output_png=False,
+            poll_interval=2.0,
+            fast_refresh_interval=2.0,
+            normal_refresh_interval=4.0,
+            fast_clean_every=30,
+            full_refresh_every=120,
+        )
+
+        sequence = [
+            3000,  # 0: Normal 8-tile -> show_full
+            5200,  # 1: Jump >= 75% -> fullscreen (white) via display_Fast_Base
+            5200,  # 2: Stay at 5200 W -> zero extra SPI activations
+            5500,  # 3: 5.2 kW -> 5.5 kW -> partial update
+            6100,  # 4: Jump >= 90% tick 1 -> siren inverted=True (black bg)
+            6100,  # 5: Constant 6100 W tick 2 -> siren inverted=False (white bg)
+            6100,  # 6: Constant 6100 W tick 3 -> siren inverted=True (black bg)
+            5400,  # 7: Drop to 75%..90% -> immediately exits siren via display_Fast_Base
+            2800,  # 8: Drop < 75% -> show_full (0xF7) back to 8-tile
+            2500,  # 9: Subsequent 8-tile partial refresh stays in sync
+        ]
+        snapshots: list[dict[str, Any]] = []
+        now = [100.0]
+
+        class _FakePoller:
+            def __init__(self, **_kwargs: Any) -> None:
+                self.idx = 0
+
+            def poll(self, now_monotonic: float | None = None) -> SolarMetrics:
+                val = sequence[self.idx]
+                self.idx += 1
+                return SolarMetrics(0.0, val, 2000, 0, 0, 60.0, 5.0, 8.0, 1.0, 2.0)
+
+            def close(self) -> None:
+                pass
+
+        class _StepEvent:
+            def __init__(self) -> None:
+                self._done = False
+
+            def is_set(self) -> bool:
+                return self._done
+
+            def set(self) -> None:
+                self._done = True
+
+            def wait(self, _timeout: float | None = None) -> bool:
+                snapshots.append(
+                    {
+                        "act_count": len(mock_cfg.activations),
+                        "last_mode": mock_cfg.activations[-1]["mode"] if mock_cfg.activations else None,
+                        "ram_24": bytes(mock_cfg.ram_24),
+                        "ram_26": bytes(mock_cfg.ram_26),
+                    }
+                )
+                if len(snapshots) >= len(sequence):
+                    self._done = True
+                now[0] += 2.0
+                return self._done
+
+        with (
+            mock.patch("waveshare_epd.epd2in7_V2.epdconfig", mock_cfg),
+            mock.patch("dashboard.SungrowPoller", _FakePoller),
+            mock.patch("dashboard.threading.Event", _StepEvent),
+            mock.patch("dashboard.time.monotonic", side_effect=lambda: now[0]),
+            mock.patch("dashboard.signal.signal"),
+        ):
+            rc = dashboard.run_loop(cfg, once=False)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(snapshots), len(sequence))
+
+        # 1. Normal 8-tile (3000 W) -> show_full (0xF7)
+        exp_3000 = bytes(epd_ref.getbuffer(dashboard.render(self._metrics(3000))))
+        self.assertEqual(snapshots[0]["last_mode"], 0xF7)
+        self.assertEqual(snapshots[0]["ram_24"], exp_3000)
+        self.assertEqual(snapshots[0]["ram_26"], exp_3000)
+
+        # 2. Jump to 5200 W -> fullscreen (inverted=False) via display_Fast_Base (0xC7)
+        exp_5200 = bytes(epd_ref.getbuffer(dashboard.render_fullscreen_power(5200, inverted=False)))
+        self.assertEqual(snapshots[1]["last_mode"], 0xC7)
+        self.assertEqual(snapshots[1]["ram_24"], exp_5200)
+        self.assertEqual(snapshots[1]["ram_26"], exp_5200)
+
+        # 3. Stay at 5200 W -> zero extra SPI activations
+        self.assertEqual(snapshots[2]["act_count"], snapshots[1]["act_count"])
+
+        # 4. Change to 5500 W -> partial update (0xFF), ram_26 matches 5.5 kW
+        exp_5500 = bytes(epd_ref.getbuffer(dashboard.render_fullscreen_power(5500, inverted=False)))
+        self.assertGreater(snapshots[3]["act_count"], snapshots[2]["act_count"])
+        self.assertEqual(snapshots[3]["last_mode"], 0xFF)
+        self.assertEqual(snapshots[3]["ram_26"], exp_5500)
+
+        # 5. 3 consecutive ticks at 6100 W -> True (black), False (white), True (black)
+        exp_6100_inv = bytes(epd_ref.getbuffer(dashboard.render_fullscreen_power(6100, inverted=True)))
+        exp_6100_norm = bytes(epd_ref.getbuffer(dashboard.render_fullscreen_power(6100, inverted=False)))
+        self.assertEqual(snapshots[4]["act_count"] - snapshots[3]["act_count"], 1)
+        self.assertEqual(snapshots[4]["last_mode"], 0xFF)
+        self.assertEqual(snapshots[4]["ram_26"], exp_6100_inv)
+
+        self.assertEqual(snapshots[5]["act_count"] - snapshots[4]["act_count"], 1)
+        self.assertEqual(snapshots[5]["last_mode"], 0xFF)
+        self.assertEqual(snapshots[5]["ram_26"], exp_6100_norm)
+
+        self.assertEqual(snapshots[6]["act_count"] - snapshots[5]["act_count"], 1)
+        self.assertEqual(snapshots[6]["last_mode"], 0xFF)
+        self.assertEqual(snapshots[6]["ram_26"], exp_6100_inv)
+
+        # 6. Drop to 5400 W -> exits siren via display_Fast_Base (0xC7), ram_24 == ram_26
+        exp_5400 = bytes(epd_ref.getbuffer(dashboard.render_fullscreen_power(5400, inverted=False)))
+        self.assertEqual(snapshots[7]["last_mode"], 0xC7)
+        self.assertEqual(snapshots[7]["ram_24"], exp_5400)
+        self.assertEqual(snapshots[7]["ram_26"], exp_5400)
+
+        # 7. Drop to 2800 W -> show_full (0xF7), then 2500 W partial stays in sync
+        exp_2800 = bytes(epd_ref.getbuffer(dashboard.render(self._metrics(2800))))
+        self.assertEqual(snapshots[8]["last_mode"], 0xF7)
+        self.assertEqual(snapshots[8]["ram_24"], exp_2800)
+        self.assertEqual(snapshots[8]["ram_26"], exp_2800)
+
+        exp_2500 = bytes(epd_ref.getbuffer(dashboard.render(self._metrics(2500))))
+        self.assertEqual(snapshots[9]["last_mode"], 0xFF)
+        self.assertEqual(snapshots[9]["ram_26"], exp_2500)
+
+        # --once at >= 75% and >= 90%
+        for hp, inv in ((5200, False), (6100, True)):
+            once_mock = _MockSSD1680Config(ping_pong=True)
+
+            class _OncePoller:
+                def __init__(self, **_kwargs: Any) -> None:
+                    pass
+
+                def poll(self, now_monotonic: float | None = None) -> SolarMetrics:
+                    return SolarMetrics(0.0, hp, 2000, 0, 0, 60.0, 5.0, 8.0, 1.0, 2.0)
+
+                def close(self) -> None:
+                    pass
+
+            with (
+                mock.patch("waveshare_epd.epd2in7_V2.epdconfig", once_mock),
+                mock.patch("dashboard.SungrowPoller", _OncePoller),
+                mock.patch("dashboard.signal.signal"),
+            ):
+                self.assertEqual(dashboard.run_loop(cfg, once=True), 0)
+            exp_once = bytes(epd_ref.getbuffer(dashboard.render_fullscreen_power(hp, inverted=inv)))
+            self.assertEqual(once_mock.activations[-1]["mode"], 0xF7)
+            self.assertEqual(bytes(once_mock.ram_24), exp_once)
+            self.assertEqual(bytes(once_mock.ram_26), exp_once)
+
+
 if __name__ == "__main__":
     unittest.main()

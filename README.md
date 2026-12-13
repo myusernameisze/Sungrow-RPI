@@ -31,6 +31,7 @@ The `264×176` display is divided into a `2×4` grid of `66×88` tiles:
 
 - **Automatic `SHx.0RT` & `SHx.0RS` daily grid totals**: On `SHx.0RT` inverters, daily import (`13035`) and export (`13044`) registers report directly. On `SHx.0RS` firmwares where those daily registers stay `0.0`, `Sungrow-RPI` tracks a local midnight baseline against cumulative registers `13036–13037` and `13045–13046`, persisted in `.state/daily_energy.json` (`0600` permissions) using `TIME_ZONE`, and reports `max(daily_reg, total - midnight_base)`.
 - **Derived daily consumption (`CONS.`)**: Computed as `max(0.0, PV_today - Export_today + Import_today - Batt_Charge_today + Batt_Discharge_today)`.
+- **High-load full-screen (`>= 75%`) & inverted siren (`>= 90%`)**: When household load (`CASA`) reaches `FULLSCREEN_LOAD_PCT` (`75%` of `MAX_HOME_POWER_W`, `4.95 kW` by default on `6.6 kW`), the display switches to a giant full-screen power readout (value and unit only) using glyph-level partial updates. At `>= SIREN_LOAD_PCT` (`90%`, `5.94 kW` by default), it enters an inverted black/white siren mode that flips polarity on every poll tick, automatically stepping back to normal full-screen below `90%` and restoring the 8-tile dashboard via a full anti-ghosting refresh below `75%`.
 - **Offline notice**: If all fast `FC04` reads fail continuously for 30 seconds, the display switches to a `MODBUS OFFLINE` notice and automatically restores the dashboard on recovery.
 
 ## Optional On-Demand Telemetry (`PNE Values`)
@@ -162,6 +163,9 @@ CLI flags: `--once` (poll once and exit), `--preview` (skip SPI/GPIO and write P
 | `FAST_DELTA_KWH` | `0.5` | Energy `kWh` delta threshold triggering fast refresh |
 | `FAST_CLEAN_EVERY` | `30` | Partial refreshes before a fast base refresh (`0` disables) |
 | `FULL_REFRESH_EVERY` | `120` | Partial refreshes before a full anti-ghosting base refresh (`0` disables) |
+| `MAX_HOME_POWER_W` | `6600` | Household load reference capacity in watts (`<= 0` disables alert modes) |
+| `FULLSCREEN_LOAD_PCT` | `75` | Threshold (`75` or `0.75`) for giant full-screen load mode |
+| `SIREN_LOAD_PCT` | `90` | Threshold (`90` or `0.90`) for inverted black/white siren mode |
 | `PREVIEW_ONLY` | `false` | If `true`, skip e-Paper hardware and render PNG only |
 | `SAVE_OUTPUT_PNG` | `true` | Atomically write `OUTPUT_PNG_PATH` after each display update |
 | `OUTPUT_PNG_PATH` | `output.png` | Output PNG path (relative to repo root or absolute) |

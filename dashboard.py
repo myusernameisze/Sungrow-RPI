@@ -72,6 +72,9 @@ class DashboardConfig:
     fast_delta_kwh: float = 0.5
     fast_clean_every: int = 30
     full_refresh_every: int = 120
+    max_home_power_w: float = 6600.0
+    fullscreen_load_pct: float = 0.75
+    siren_load_pct: float = 0.90
     preview_only: bool = False
     save_output_png: bool = True
     output_png_path: Path = Path("output.png")
@@ -89,6 +92,11 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _normalize_load_pct(val: float) -> float:
+    """Normalize a percentage (>1.0) or ratio (<=1.0) load threshold into a ratio."""
+    return val / 100.0 if val > 1.0 else val
 
 
 def load_dotenv(path: Path = Path(".env")) -> None:
@@ -158,6 +166,21 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         )
         pne_values_enabled = False
 
+    max_home_power_w = float(os.environ.get("MAX_HOME_POWER_W", "6600") or "6600")
+    fullscreen_load_pct = _normalize_load_pct(
+        float(os.environ.get("FULLSCREEN_LOAD_PCT", "75") or "75")
+    )
+    siren_load_pct = _normalize_load_pct(
+        float(os.environ.get("SIREN_LOAD_PCT", "90") or "90")
+    )
+    if siren_load_pct < fullscreen_load_pct:
+        logger.warning(
+            "SIREN_LOAD_PCT (%.3f) is lower than FULLSCREEN_LOAD_PCT (%.3f); clamping siren threshold",
+            siren_load_pct,
+            fullscreen_load_pct,
+        )
+        siren_load_pct = fullscreen_load_pct
+
     return DashboardConfig(
         host=host,
         port=port,
@@ -172,6 +195,9 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         fast_delta_kwh=float(os.environ.get("FAST_DELTA_KWH", "0.5") or "0.5"),
         fast_clean_every=int(os.environ.get("FAST_CLEAN_EVERY", "30") or "30"),
         full_refresh_every=int(os.environ.get("FULL_REFRESH_EVERY", "120") or "120"),
+        max_home_power_w=max_home_power_w,
+        fullscreen_load_pct=fullscreen_load_pct,
+        siren_load_pct=siren_load_pct,
         preview_only=preview_only,
         save_output_png=_parse_bool(os.environ.get("SAVE_OUTPUT_PNG"), True),
         output_png_path=out_png,
@@ -215,6 +241,22 @@ def percent(val: float | int | None) -> tuple[str, str]:
     if val is None:
         return ("--", "")
     return (f"{int(round(float(val)))}", "%")
+
+
+def classify_load_alert(home_power: int | float | None, cfg: DashboardConfig) -> str:
+    """Classify household load into 'normal', 'fullscreen', or 'siren'."""
+    if home_power is None or cfg.max_home_power_w <= 0:
+        return "normal"
+    fs_pct = _normalize_load_pct(cfg.fullscreen_load_pct)
+    siren_pct = max(_normalize_load_pct(cfg.siren_load_pct), fs_pct)
+    siren_w = round(cfg.max_home_power_w * siren_pct, 3)
+    fs_w = round(cfg.max_home_power_w * fs_pct, 3)
+    val = float(home_power)
+    if val >= siren_w:
+        return "siren"
+    if val >= fs_w:
+        return "fullscreen"
+    return "normal"
 
 
 @functools.lru_cache(maxsize=32)
@@ -345,12 +387,13 @@ def _draw_centered_text(
     top_y: int,
     text: str,
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    fill: int = 0,
 ) -> None:
     if not text:
         return
     bbox = draw.textbbox((0, 0), text, font=font)
     text_w = bbox[2] - bbox[0]
-    draw.text((cx - text_w // 2 - bbox[0], top_y - bbox[1]), text, fill=0, font=font)
+    draw.text((cx - text_w // 2 - bbox[0], top_y - bbox[1]), text, fill=fill, font=font)
 
 
 def draw_tile(draw: ImageDraw.ImageDraw, tile: TileSpec) -> None:
@@ -412,6 +455,49 @@ def render(metrics: SolarMetrics) -> Image.Image:
     draw = ImageDraw.Draw(canvas)
     for tile in build_tiles(metrics):
         draw_tile(draw, tile)
+    return canvas
+
+
+def render_fullscreen_power(
+    home_power: int | float | None,
+    *,
+    inverted: bool = False,
+) -> Image.Image:
+    """Render giant full-screen power value and unit only (normal or inverted polarity)."""
+    bg = 0 if inverted else 1
+    fg = 1 if inverted else 0
+    canvas = Image.new("1", (WIDTH, HEIGHT), bg)
+    draw = ImageDraw.Draw(canvas)
+
+    value_text, unit_text = power(home_power)
+    val_size = 114
+    val_font = get_font(val_size, bold=True)
+    val_bbox = draw.textbbox((0, 0), value_text, font=val_font)
+    while val_size > 48 and (
+        (val_bbox[2] - val_bbox[0]) > WIDTH - 24
+        or (val_bbox[3] - val_bbox[1]) > 104
+    ):
+        val_size -= 4
+        val_font = get_font(val_size, bold=True)
+        val_bbox = draw.textbbox((0, 0), value_text, font=val_font)
+
+    val_h = val_bbox[3] - val_bbox[1]
+    if unit_text:
+        unit_font = get_font(32, bold=True)
+        unit_bbox = draw.textbbox((0, 0), unit_text, font=unit_font)
+        unit_h = unit_bbox[3] - unit_bbox[1]
+        gap = 14
+        total_h = val_h + gap + unit_h
+    else:
+        unit_font = None
+        gap = 0
+        total_h = val_h
+
+    top_y = (HEIGHT - total_h) // 2
+    cx = WIDTH // 2
+    _draw_centered_text(draw, cx, top_y, value_text, val_font, fill=fg)
+    if unit_text and unit_font is not None:
+        _draw_centered_text(draw, cx, top_y + val_h + gap, unit_text, unit_font, fill=fg)
     return canvas
 
 
@@ -570,6 +656,48 @@ def build_preclear_canvas(
     return clear_canvas
 
 
+def _ink_row_bands(
+    old_px: Any,
+    new_px: Any,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+) -> list[tuple[int, int]]:
+    """Return contiguous horizontal (band_y0, band_y1) ranges containing ink in either canvas."""
+    bands: list[tuple[int, int]] = []
+    band_y0: int | None = None
+    for cy in range(y0, y1 + 1):
+        has_ink = any(
+            old_px[cx, cy] == 0 or new_px[cx, cy] == 0
+            for cx in range(x0, x1 + 1)
+        )
+        if has_ink and band_y0 is None:
+            band_y0 = cy
+        elif not has_ink and band_y0 is not None:
+            bands.append((band_y0, cy - 1))
+            band_y0 = None
+    if band_y0 is not None:
+        bands.append((band_y0, y1))
+    return bands
+
+
+def build_fullscreen_preclear_canvas(
+    old_canvas: Image.Image,
+    new_canvas: Image.Image,
+) -> Image.Image:
+    """Return a Pass-1 canvas clearing only changed glyph runs in full-screen mode."""
+    clear_canvas = old_canvas.copy()
+    old_px = old_canvas.load()
+    new_px = new_canvas.load()
+    draw = ImageDraw.Draw(clear_canvas)
+    x0, x1 = 1, WIDTH - 2
+    for band_y0, band_y1 in _ink_row_bands(old_px, new_px, x0, x1, 0, HEIGHT - 1):
+        for run_x0, run_x1 in changed_glyph_runs(old_px, new_px, x0, x1, band_y0, band_y1):
+            draw.rectangle((run_x0, band_y0, run_x1, band_y1), fill=1)
+    return clear_canvas
+
+
 def evaluate_dirty_tiles(
     displayed: Sequence[TileSpec] | None,
     candidate: Sequence[TileSpec],
@@ -666,41 +794,89 @@ class EpaperDisplay:
         if self.cfg.save_output_png:
             _save_png_atomic(self.canvas, self.cfg.output_png_path)
 
-    def _render_fresh(self, tiles: Sequence[TileSpec]) -> bytearray:
+    def _render_fresh_canvas(self, tiles: Sequence[TileSpec]) -> tuple[Image.Image, bytearray]:
         fresh = Image.new("1", (WIDTH, HEIGHT), 1)
         draw = ImageDraw.Draw(fresh)
         for tile in tiles:
             draw_tile(draw, tile)
-        self.canvas = fresh
-        return self._getbuffer(self.canvas)
+        return fresh, self._getbuffer(fresh)
+
+    def _push_base(self, next_canvas: Image.Image, new_buf: bytearray, *, fast: bool) -> str:
+        if self._epd is not None:
+            self._sleeping = False
+            if fast:
+                self._epd.init_Fast()
+                self._epd.display_Fast_Base(new_buf)
+            else:
+                self._epd.init()
+                self._epd.display_Base(new_buf)
+        self.canvas = next_canvas
+        self.prev_buf = bytearray(new_buf)
+        self.partial_count = (self.partial_count + 1) if fast else 0
+        self._maybe_save_png()
+        return "fast" if fast else "full"
 
     def show_full(self, tiles: Sequence[TileSpec]) -> str:
         """Redraw all 8 tiles and push a full anti-ghosting base refresh."""
-        new_buf = self._render_fresh(tiles)
-
-        if self._epd is not None:
-            self._sleeping = False
-            self._epd.init()
-            self._epd.display_Base(new_buf)
-
-        self.prev_buf = bytearray(new_buf)
-        self.partial_count = 0
-        self._maybe_save_png()
-        return "full"
+        fresh, new_buf = self._render_fresh_canvas(tiles)
+        return self._push_base(fresh, new_buf, fast=False)
 
     def show_fast(self, tiles: Sequence[TileSpec]) -> str:
         """Redraw all 8 tiles and push a fast LUT base refresh."""
-        new_buf = self._render_fresh(tiles)
+        fresh, new_buf = self._render_fresh_canvas(tiles)
+        return self._push_base(fresh, new_buf, fast=True)
+
+    def show_fullscreen_power(
+        self,
+        home_power: float | int | None,
+        *,
+        inverted: bool = False,
+        force_base: bool = False,
+    ) -> str:
+        """Render and push the high-load full-screen power readout (normal or inverted siren)."""
+        next_canvas = render_fullscreen_power(home_power, inverted=inverted)
+        new_buf = self._getbuffer(next_canvas)
+
+        if self.prev_buf is None or (
+            not force_base
+            and self.cfg.full_refresh_every > 0
+            and self.partial_count >= self.cfg.full_refresh_every
+        ):
+            return self._push_base(next_canvas, new_buf, fast=False)
+
+        if force_base or (
+            self.cfg.fast_clean_every > 0
+            and self.partial_count > 0
+            and (self.partial_count % self.cfg.fast_clean_every) == 0
+        ):
+            return self._push_base(next_canvas, new_buf, fast=True)
+
+        prev_inverted = self.canvas.getpixel((0, 0)) == 0
+        if inverted or prev_inverted != inverted:
+            if self._epd is not None:
+                self._sleeping = False
+                self._epd.display_Partial_Frame(new_buf)
+            self.canvas = next_canvas
+            self.prev_buf = bytearray(new_buf)
+            self.partial_count += 1
+            self._maybe_save_png()
+            return "siren-invert"
+
+        clear_canvas = build_fullscreen_preclear_canvas(self.canvas, next_canvas)
+        clear_buf = self._getbuffer(clear_canvas)
+        needs_preclear = clear_buf != self.prev_buf
 
         if self._epd is not None:
             self._sleeping = False
-            self._epd.init_Fast()
-            self._epd.display_Fast_Base(new_buf)
+            if needs_preclear:
+                self._epd.display_Partial_Frame(clear_buf)
+            self._epd.display_Partial_Frame(new_buf)
 
+        self.canvas = next_canvas
         self.prev_buf = bytearray(new_buf)
         self.partial_count += 1
         self._maybe_save_png()
-        return "fast"
+        return "partial-clean" if needs_preclear else "partial"
 
     def show_partial(self, dirty_tiles: Sequence[TileSpec], all_tiles: Sequence[TileSpec]) -> str:
         """Update dirty tiles via glyph-level pre-clear and vendor full-0x24 partial frames."""
@@ -822,6 +998,9 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
     signal.signal(signal.SIGINT, _handle_sig)
 
     displayed_tiles: list[TileSpec] | None = None
+    fullscreen_tile: TileSpec | None = None
+    prev_alert_mode: str | None = None
+    siren_inverted = False
     last_refresh_started_at: float | None = None
     first_error_at: float | None = None
     error_shown = False
@@ -850,19 +1029,80 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
                 if not error_shown and (poll_started - first_error_at) >= cfg.error_timeout_seconds:
                     display.show_error(f"Inverter unreachable at {cfg.host}:{cfg.port}")
                     displayed_tiles = None
+                    fullscreen_tile = None
+                    prev_alert_mode = None
+                    siren_inverted = False
                     last_refresh_started_at = None
                     error_shown = True
                 if once:
                     return 1
             else:
                 first_error_at = None
+                was_error = error_shown
+                error_shown = False
                 candidate = build_tiles(metrics)
-                if error_shown:
-                    display.show_full(candidate)
-                    displayed_tiles = candidate
+                alert_mode = classify_load_alert(metrics.home_power, cfg)
+
+                if alert_mode == "siren":
+                    siren_inverted = True if prev_alert_mode != "siren" else not siren_inverted
+                    t_draw0 = time.monotonic()
+                    mode = display.show_fullscreen_power(
+                        metrics.home_power,
+                        inverted=siren_inverted,
+                        force_base=was_error,
+                    )
+                    draw_ms = (time.monotonic() - t_draw0) * 1000.0
+                    val_str, unit_str = power(metrics.home_power)
+                    logger.info(
+                        "Display %s refresh in %.0f ms [CASA=%s%s siren=%s]",
+                        mode,
+                        draw_ms,
+                        val_str,
+                        unit_str,
+                        "inverted" if siren_inverted else "normal",
+                    )
+                    prev_alert_mode = "siren"
+                    displayed_tiles = None
+                    fullscreen_tile = None
                     last_refresh_started_at = poll_started
-                    error_shown = False
+                elif alert_mode == "fullscreen":
+                    siren_inverted = False
+                    displayed_tiles = None
+                    entering_fullscreen = prev_alert_mode != "fullscreen"
+                    if entering_fullscreen:
+                        do_draw = True
+                    else:
+                        _, do_draw, _ = should_refresh(
+                            [fullscreen_tile] if fullscreen_tile is not None else None,
+                            [candidate[0]],
+                            poll_started,
+                            last_refresh_started_at,
+                            cfg,
+                        )
+                    if do_draw:
+                        t_draw0 = time.monotonic()
+                        mode = display.show_fullscreen_power(
+                            metrics.home_power,
+                            inverted=False,
+                            force_base=entering_fullscreen,
+                        )
+                        draw_ms = (time.monotonic() - t_draw0) * 1000.0
+                        val_str, unit_str = power(metrics.home_power)
+                        logger.info(
+                            "Display %s refresh in %.0f ms [CASA=%s%s fullscreen]",
+                            mode,
+                            draw_ms,
+                            val_str,
+                            unit_str,
+                        )
+                        fullscreen_tile = candidate[0]
+                        last_refresh_started_at = poll_started
+                    prev_alert_mode = "fullscreen"
                 else:
+                    if prev_alert_mode in ("fullscreen", "siren"):
+                        displayed_tiles = None
+                        fullscreen_tile = None
+                        siren_inverted = False
                     dirty, do_draw, is_full = should_refresh(
                         displayed_tiles,
                         candidate,
@@ -892,6 +1132,7 @@ def run_loop(cfg: DashboardConfig, once: bool = False) -> int:
                         )
                         displayed_tiles = candidate
                         last_refresh_started_at = poll_started
+                    prev_alert_mode = "normal"
 
                 if once:
                     return 0
