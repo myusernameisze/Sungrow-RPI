@@ -544,6 +544,152 @@ class ConfigAndCadenceTests(unittest.TestCase):
             self.assertEqual(len(mock_cfg.ram_26_writes) - r26_before, 0)
             self.assertEqual(mock_cfg.ram_26, disp._getbuffer(disp.canvas))
 
+    def test_ram_png_defaults_and_preview_auto_enable(self) -> None:
+        cfg_default = dashboard.DashboardConfig()
+        self.assertFalse(cfg_default.save_output_png)
+        if Path("/dev/shm").is_dir():
+            self.assertEqual(cfg_default.output_png_path, Path("/dev/shm/sungrow-output.png"))
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("SAVE_OUTPUT_PNG", "OUTPUT_PNG_PATH", "PREVIEW_ONLY")
+        }
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch("dashboard.load_dotenv"),
+        ):
+            cfg_normal = dashboard.load_config()
+            self.assertFalse(cfg_normal.save_output_png)
+            if Path("/dev/shm").is_dir():
+                self.assertEqual(cfg_normal.output_png_path, Path("/dev/shm/sungrow-output.png"))
+
+            cfg_cli_preview = dashboard.load_config(dashboard.parse_args(["--preview"]))
+            self.assertTrue(cfg_cli_preview.save_output_png)
+
+        with (
+            mock.patch.dict(os.environ, {**clean_env, "PREVIEW_ONLY": "true"}, clear=True),
+            mock.patch("dashboard.load_dotenv"),
+        ):
+            self.assertTrue(dashboard.load_config().save_output_png)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {**clean_env, "PREVIEW_ONLY": "true", "SAVE_OUTPUT_PNG": "false"},
+                clear=True,
+            ),
+            mock.patch("dashboard.load_dotenv"),
+        ):
+            self.assertFalse(dashboard.load_config().save_output_png)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {**clean_env, "PREVIEW_ONLY": "false", "SAVE_OUTPUT_PNG": "true"},
+                clear=True,
+            ),
+            mock.patch("dashboard.load_dotenv"),
+        ):
+            self.assertTrue(dashboard.load_config().save_output_png)
+
+    def test_ram_png_path_relocation_and_relative_resolution(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("SAVE_OUTPUT_PNG", "OUTPUT_PNG_PATH", "PREVIEW_ONLY")
+        }
+        ram_dir = dashboard._default_ram_dir()
+        disk_path = ROOT / "disk-output.png"
+        relocated_disk_target = ram_dir / "disk-output.png"
+
+        try:
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {**clean_env, "OUTPUT_PNG_PATH": "output.png"},
+                    clear=True,
+                ),
+                mock.patch("dashboard.load_dotenv"),
+            ):
+                cfg_rel = dashboard.load_config()
+                self.assertEqual(cfg_rel.output_png_path, ram_dir / "output.png")
+                self.assertFalse((ROOT / "output.png").exists())
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {**clean_env, "OUTPUT_PNG_PATH": "../../escape.png"},
+                    clear=True,
+                ),
+                mock.patch("dashboard.load_dotenv"),
+            ):
+                cfg_escape = dashboard.load_config()
+                self.assertEqual(cfg_escape.output_png_path, ram_dir / "escape.png")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {**clean_env, "OUTPUT_PNG_PATH": str(disk_path)},
+                    clear=True,
+                ),
+                mock.patch("dashboard.load_dotenv"),
+                self.assertLogs("sungrow_rpi", level="WARNING") as logs,
+            ):
+                cfg_disk = dashboard.load_config()
+                self.assertEqual(cfg_disk.output_png_path, relocated_disk_target)
+            self.assertTrue(any("not on a RAM filesystem" in line for line in logs.output))
+
+            with self.assertLogs("sungrow_rpi", level="WARNING"):
+                saved = dashboard._save_png_atomic(
+                    Image.new("1", (dashboard.WIDTH, dashboard.HEIGHT), 1),
+                    disk_path,
+                )
+            self.assertEqual(saved, relocated_disk_target)
+            self.assertTrue(relocated_disk_target.is_file())
+            self.assertFalse(disk_path.exists())
+        finally:
+            relocated_disk_target.unlink(missing_ok=True)
+            disk_path.unlink(missing_ok=True)
+
+    def test_epaper_display_png_writes_only_when_enabled_in_ram_dir(self) -> None:
+        m0 = SolarMetrics(0.0, 800, 1200, 300, 0, 50.0, 5.0, 8.0, 1.0, 2.0)
+        m1 = SolarMetrics(1.0, 950, 1200, 300, 0, 50.0, 5.0, 8.0, 1.0, 2.0)
+        tiles0 = dashboard.build_tiles(m0)
+        tiles1 = dashboard.build_tiles(m1)
+
+        with tempfile.TemporaryDirectory(dir=dashboard._default_ram_dir()) as ram_tmp:
+            ram_tmp_path = Path(ram_tmp)
+            disabled_path = ram_tmp_path / "disabled.png"
+            disp_off = dashboard.EpaperDisplay(
+                dashboard.DashboardConfig(
+                    preview_only=True,
+                    save_output_png=False,
+                    output_png_path=disabled_path,
+                )
+            )
+            disp_off.show_full(tiles0)
+            disp_off.show_partial([tiles1[0]], tiles1)
+            self.assertFalse(disabled_path.exists())
+
+            enabled_path = ram_tmp_path / "enabled.png"
+            disp_on = dashboard.EpaperDisplay(
+                dashboard.DashboardConfig(
+                    preview_only=True,
+                    save_output_png=True,
+                    output_png_path=enabled_path,
+                )
+            )
+            disp_on.show_full(tiles0)
+            self.assertTrue(enabled_path.is_file())
+            with Image.open(enabled_path) as img:
+                self.assertEqual(img.format, "PNG")
+                self.assertEqual(img.size, (264, 176))
+
+            disp_on.show_partial([tiles1[0]], tiles1)
+            self.assertTrue(enabled_path.is_file())
+            self.assertEqual([p.name for p in ram_tmp_path.iterdir()], ["enabled.png"])
+
 
 class ReadBusyTimeoutTests(unittest.TestCase):
     def test_read_busy_timeout_returns_false_without_hanging(self) -> None:

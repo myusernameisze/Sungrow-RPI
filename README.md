@@ -156,7 +156,7 @@ pip install -r requirements.txt
 python3 dashboard.py --render-sample --preview
 ```
 
-This writes `output.png` using synthetic sample data.
+This writes `/dev/shm/sungrow-output.png` (in RAM `tmpfs`) using synthetic sample data.
 
 **2. Test a single live Modbus poll and PNG preview:**
 
@@ -200,8 +200,8 @@ CLI flags: `--once` (poll once and exit), `--preview` (skip SPI/GPIO and write P
 | `FULLSCREEN_LOAD_PCT` | `75` | Threshold (`75` or `0.75`) for giant full-screen load mode |
 | `SIREN_LOAD_PCT` | `90` | Threshold (`90` or `0.90`) for inverted black/white siren mode |
 | `PREVIEW_ONLY` | `false` | If `true`, skip e-Paper hardware and render PNG only |
-| `SAVE_OUTPUT_PNG` | `true` | Atomically write `OUTPUT_PNG_PATH` after each display update |
-| `OUTPUT_PNG_PATH` | `output.png` | Output PNG path (relative to repo root or absolute) |
+| `SAVE_OUTPUT_PNG` | `false` | Atomically write `OUTPUT_PNG_PATH` after each display update (auto-enabled when `PREVIEW_ONLY=true` / `--preview`) |
+| `OUTPUT_PNG_PATH` | `/dev/shm/sungrow-output.png` | Output PNG path (always resolved onto a RAM `tmpfs`/`ramfs` filesystem to prevent SD card writes) |
 | `STATE_PATH` | `.state/daily_energy.json` | Persistent JSON file for daily grid import/export baselines |
 | `LOG_LEVEL` | `INFO` | Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `PNE_VALUES_ENABLED` | `false` | Enable optional PersonalNotificationEngine (`PNE Values`) on-demand telemetry |

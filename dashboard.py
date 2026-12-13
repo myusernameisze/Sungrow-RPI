@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 import logging
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Sequence
@@ -84,8 +86,8 @@ class DashboardConfig:
     fullscreen_load_pct: float = 0.75
     siren_load_pct: float = 0.90
     preview_only: bool = False
-    save_output_png: bool = True
-    output_png_path: Path = Path("output.png")
+    save_output_png: bool = False
+    output_png_path: Path = field(default_factory=lambda: _default_ram_dir() / "sungrow-output.png")
     state_path: Path = Path(".state/daily_energy.json")
     error_timeout_seconds: float = 30.0
     page_timeout_seconds: float = 60.0
@@ -104,6 +106,108 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _unescape_mount_path(raw: str) -> str:
+    return re.sub(
+        r"\\(040|011|012|134)",
+        lambda m: {"040": " ", "011": "\t", "012": "\n", "134": "\\"}[m.group(1)],
+        raw,
+    )
+
+
+def _read_proc_mounts() -> list[tuple[Path, str]] | None:
+    proc_mounts = Path("/proc/mounts")
+    try:
+        if not proc_mounts.is_file():
+            return None
+        content = proc_mounts.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    mounts: list[tuple[Path, str]] = []
+    for line in content.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mounts.append((Path(_unescape_mount_path(parts[1])), parts[2]))
+    return mounts
+
+
+def _match_mount_fstype(target: Path, mounts: list[tuple[Path, str]]) -> str | None:
+    best_len = -1
+    best_fstype: str | None = None
+    for mp, fstype in mounts:
+        if mp.is_absolute() and target.is_relative_to(mp):
+            mp_len = len(mp.parts)
+            if mp_len >= best_len:
+                best_len = mp_len
+                best_fstype = fstype
+    return best_fstype
+
+
+def _default_ram_dir() -> Path:
+    """Return a RAM-backed (tmpfs/ramfs) directory for transient PNG previews."""
+    shm_dir = Path("/dev/shm")
+    mounts = _read_proc_mounts()
+    if mounts is not None:
+        preferred: list[Path] = [shm_dir, Path("/tmp")]
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if xdg_runtime:
+            preferred.append(Path(xdg_runtime))
+        preferred.append(Path("/run"))
+
+        for cand in preferred:
+            if cand.is_dir() and os.access(cand, os.W_OK | os.X_OK):
+                if _match_mount_fstype(cand.resolve(strict=False), mounts) in ("tmpfs", "ramfs"):
+                    return cand
+
+        for mp, fstype in mounts:
+            if fstype in ("tmpfs", "ramfs") and mp.is_dir() and os.access(mp, os.W_OK | os.X_OK):
+                return mp
+
+    if shm_dir.is_dir():
+        return shm_dir
+    return Path(tempfile.gettempdir())
+
+
+def _is_ram_backed_path(path: Path) -> bool:
+    """Return True when path resides on a tmpfs/ramfs mount (or temp RAM dir off-Linux)."""
+    target = path.resolve(strict=False)
+    mounts = _read_proc_mounts()
+    if mounts is not None:
+        return _match_mount_fstype(target, mounts) in ("tmpfs", "ramfs")
+    ram_root = _default_ram_dir().resolve(strict=False)
+    temp_root = Path(tempfile.gettempdir()).resolve(strict=False)
+    return target.is_relative_to(ram_root) or target.is_relative_to(temp_root)
+
+
+def _resolve_ram_png_path(raw: str | Path | None) -> Path:
+    """Resolve OUTPUT_PNG_PATH onto a RAM-backed (tmpfs/ramfs) location."""
+    ram_dir = _default_ram_dir()
+    default_name = "sungrow-output.png"
+    if raw is None or not str(raw).strip():
+        return ram_dir / default_name
+
+    candidate = Path(str(raw).strip())
+    if not candidate.is_absolute():
+        ram_root = ram_dir.resolve(strict=False)
+        resolved = (ram_dir / candidate).resolve(strict=False)
+        if not resolved.is_relative_to(ram_root) or resolved == ram_root:
+            return ram_dir / (candidate.name or default_name)
+        if not _is_ram_backed_path(resolved):
+            return ram_dir / (candidate.name or default_name)
+        return resolved
+
+    if _is_ram_backed_path(candidate):
+        return candidate
+
+    relocated = ram_dir / (candidate.name or default_name)
+    logger.warning(
+        "OUTPUT_PNG_PATH %s is not on a RAM filesystem (tmpfs/ramfs); relocating to %s",
+        candidate,
+        relocated,
+    )
+    return relocated
 
 
 def _normalize_load_pct(val: float) -> float:
@@ -152,9 +256,12 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         if getattr(args, "preview", False):
             preview_only = True
 
-    out_png = Path(os.environ.get("OUTPUT_PNG_PATH", "output.png"))
-    if not out_png.is_absolute():
-        out_png = base_dir / out_png
+    out_png = _resolve_ram_png_path(os.environ.get("OUTPUT_PNG_PATH"))
+    raw_save_png = os.environ.get("SAVE_OUTPUT_PNG")
+    if raw_save_png is None or not raw_save_png.strip():
+        save_output_png = preview_only
+    else:
+        save_output_png = _parse_bool(raw_save_png, False)
     state_path = Path(os.environ.get("STATE_PATH", ".state/daily_energy.json"))
     if not state_path.is_absolute():
         state_path = base_dir / state_path
@@ -227,7 +334,7 @@ def load_config(args: argparse.Namespace | None = None) -> DashboardConfig:
         fullscreen_load_pct=fullscreen_load_pct,
         siren_load_pct=siren_load_pct,
         preview_only=preview_only,
-        save_output_png=_parse_bool(os.environ.get("SAVE_OUTPUT_PNG"), True),
+        save_output_png=save_output_png,
         output_png_path=out_png,
         state_path=state_path,
         page_timeout_seconds=float(os.environ.get("PAGE_TIMEOUT_SECONDS", "60") or "60"),
@@ -1020,11 +1127,13 @@ def should_refresh(
     return dirty, False, False
 
 
-def _save_png_atomic(image: Image.Image, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+def _save_png_atomic(image: Image.Image, path: Path) -> Path:
+    target = _resolve_ram_png_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     image.save(tmp, format="PNG")
-    os.replace(tmp, path)
+    os.replace(tmp, target)
+    return target
 
 
 class EpaperDisplay:
@@ -1257,7 +1366,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--render-sample",
         action="store_true",
-        help="Render a sample frame to output.png without connecting to an inverter",
+        help="Render a sample frame to RAM PNG output (/dev/shm/sungrow-output.png) without connecting to an inverter",
     )
     return parser.parse_args(argv)
 
@@ -1699,8 +1808,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.render_sample:
         img = render(_sample_metrics())
-        _save_png_atomic(img, cfg.output_png_path)
-        logger.info("Rendered sample dashboard to %s", cfg.output_png_path)
+        saved_path = _save_png_atomic(img, cfg.output_png_path)
+        logger.info("Rendered sample dashboard to %s", saved_path)
         return 0
 
     return run_loop(cfg, once=args.once)
